@@ -43,8 +43,8 @@ class LazyImageDataset(Dataset):
         """
         will lazily store and load images
         """
-        self.image_paths = image_paths
-        self.labels = labels
+        self.image_paths = list(image_paths)
+        self.labels = list(labels)
         self.transform = transform
 
     def __len__(self):
@@ -55,10 +55,11 @@ class LazyImageDataset(Dataset):
         img_path = self.image_paths[index]
 
         # Albumentations expects RGB/BGR NumPy arrays while cv2 reads as BGR
-        image = cv2.imread(img_path)
+        image = cv2.imread(str(img_path))
+        if image is None:
+            raise FileNotFoundError(f"Failed to load image at: {img_path}")
+
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-
         
         label = self.labels[index]
 
@@ -94,5 +95,5 @@ if __name__ == '__main__':
     for images, labels in train_loader:
         print(i)
         i += 1
-        print(images.size)
-        print(labels.size)
+        print(images.shape)
+        print(labels.shape)
