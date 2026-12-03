@@ -9,7 +9,7 @@ import pathlib
 from torch.utils.data import Dataset, DataLoader
 import torch
 
-from src.utils.processing_pipelines import training_transform
+from data_loaders.processing_pipelines import training_transform
 
 # assuming running from root
 
