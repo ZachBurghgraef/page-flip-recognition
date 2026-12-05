@@ -59,7 +59,7 @@ class PageFlipDataModule(L.LightningDataModule):
                 self.train_dataset,
                 batch_size=self.batch_size,
                 shuffle=True,
-                num_workers=4,
+                num_workers=self.num_workers,
                 # pin_memory=(device == "cuda"),
             )
 
@@ -68,6 +68,6 @@ class PageFlipDataModule(L.LightningDataModule):
                 self.test_dataset,
                 batch_size=self.batch_size,
                 shuffle=False,
-                num_workers=4,
+                num_workers=self.num_workers,
                 # pin_memory=(device == "cuda"),
             )
