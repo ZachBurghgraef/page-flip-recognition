@@ -1,0 +1,43 @@
+name: CI
+
+# pull_request tests each PR merged into its base branch; push tests every
+# pushed branch as-is, including direct pushes that have no PR. A branch with
+# an open PR therefore gets both runs on each push.
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12.15"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      # The lockfile pins CUDA 12.6 builds of torch, torchvision and torchaudio,
+      # which pull ~3 GB of nvidia-* / cuda-* / triton wheels. CI runners have no
+      # GPU, so install everything else from the lockfile and swap in the CPU
+      # builds of the same torch versions. Local installs are unchanged.
+      - name: Install locked dependencies except the CUDA stack
+        run: |
+          gpu_pkgs=$(python3 .github/scripts/cuda_packages.py --exclude)
+          uv sync --frozen $(printf -- '--no-install-package %s ' $gpu_pkgs)
+
+      - name: Install CPU builds of the locked torch versions
+        run: |
+          uv pip install --index-url https://download.pytorch.org/whl/cpu \
+            $(python3 .github/scripts/cuda_packages.py --cpu-pins)
+
+      - name: Run pytest
+        run: uv run --no-sync pytest
