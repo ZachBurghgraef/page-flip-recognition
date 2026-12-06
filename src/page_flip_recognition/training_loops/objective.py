@@ -1,5 +1,5 @@
 import optuna
-from src.training_loops.train import train_model
+from page_flip_recognition.training_loops.train import train_model
 
 def build_objective(base_config: dict, data_module, model):
     def objective(trial: optuna.Trial) -> float:

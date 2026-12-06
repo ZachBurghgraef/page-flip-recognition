@@ -3,6 +3,7 @@ data
 .env
 outputs
 mlruns
-__pycache__**
+__pycache__/
+*.py[cod]
 
 *.local.md
