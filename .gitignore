@@ -4,3 +4,5 @@ data
 outputs
 mlruns
 __pycache__**
+
+*.local.md
