@@ -1,8 +1,8 @@
 import lightning as L
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torchmetrics.classification import BinaryAccuracy, BinaryRecall, BinaryPrecision
+from torch import nn
+from torchmetrics.classification import BinaryAccuracy, BinaryPrecision, BinaryRecall
 
 
 class TestingNet(L.LightningModule):
@@ -16,35 +16,31 @@ class TestingNet(L.LightningModule):
     ):
         super().__init__()
         self.save_hyperparameters()
-        
+
         self.network = nn.Sequential(
             # Conv Block 1: 512x512 -> 256x256
             nn.Conv2d(in_channels, 16, kernel_size=3, padding=1),
             nn.ReLU(),
             nn.MaxPool2d(kernel_size=2, stride=2),
             nn.Dropout2d(p=dropout_rate),
-            
             # Conv Block 2: 256x256 -> 128x128
             nn.Conv2d(16, 32, kernel_size=3, padding=1),
             nn.ReLU(),
             nn.MaxPool2d(kernel_size=2, stride=2),
             nn.Dropout2d(p=dropout_rate),
-
             # Conv Block 3: 128x128 -> 64x64
             nn.Conv2d(32, 64, kernel_size=3, padding=1),
             nn.ReLU(),
             nn.MaxPool2d(kernel_size=2, stride=2),
             nn.Dropout2d(p=dropout_rate),
-            
             # Pool 64x64 -> 8x8 before flattening
             nn.AdaptiveAvgPool2d((8, 8)),
             nn.Flatten(),
-            
             # Classifier Head (updated to match 64 channels * 8 * 8)
             nn.Linear(64 * 8 * 8, hidden_size),
             nn.ReLU(),
             nn.Dropout(p=dropout_rate),
-            nn.Linear(hidden_size, 1)
+            nn.Linear(hidden_size, 1),
         )
 
         self.val_acc = BinaryAccuracy()
@@ -57,11 +53,11 @@ class TestingNet(L.LightningModule):
     def _shared_step(self, batch, stage: str):
         features, targets = batch
         logits = self(features)
-        
+
         # Ensure targets are float and match logit shape: (batch_size, 1)
         targets = targets.float().view_as(logits)
         loss = F.binary_cross_entropy_with_logits(logits, targets)
-        
+
         self.log(
             f"{stage}_loss",
             loss,
@@ -72,13 +68,31 @@ class TestingNet(L.LightningModule):
 
         if stage == "val":
             probs = torch.sigmoid(logits)
-            self.val_acc(probs,targets)
-            self.val_recall(probs,targets)
-            self.val_prec(probs,targets)
-        
-            self.log("val_acc", self.val_acc, on_step=False, on_epoch=True, prog_bar=(stage=="val"))
-            self.log("val_recall", self.val_recall, on_step=False, on_epoch=True, prog_bar=(stage=="val"))
-            self.log("val_prec", self.val_prec, on_step=False, on_epoch=True, prog_bar=(stage=="val"))
+            self.val_acc(probs, targets)
+            self.val_recall(probs, targets)
+            self.val_prec(probs, targets)
+
+            self.log(
+                "val_acc",
+                self.val_acc,
+                on_step=False,
+                on_epoch=True,
+                prog_bar=(stage == "val"),
+            )
+            self.log(
+                "val_recall",
+                self.val_recall,
+                on_step=False,
+                on_epoch=True,
+                prog_bar=(stage == "val"),
+            )
+            self.log(
+                "val_prec",
+                self.val_prec,
+                on_step=False,
+                on_epoch=True,
+                prog_bar=(stage == "val"),
+            )
 
         return loss
 
@@ -94,4 +108,3 @@ class TestingNet(L.LightningModule):
             lr=self.hparams.learning_rate,
             weight_decay=self.hparams.weight_decay,
         )
-

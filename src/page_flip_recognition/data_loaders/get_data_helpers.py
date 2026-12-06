@@ -1,46 +1,57 @@
-from typing import Any
-
-import pandas as pd
-import numpy as np
-import cv2
 import os
-import sys
 import pathlib
-from torch.utils.data import Dataset
+
+import cv2
+import pandas as pd
 import torch
+from torch.utils.data import Dataset
 
 # assuming running from root
+
 
 def get_data_path_from_dir(relative_path: pathlib.Path) -> pd.Series:
     """Load all pictures from a directory into a pd.Series"""
     return pd.Series([relative_path / file for file in os.listdir(relative_path)])
 
+
 def get_raw_data():
-    """
-    returns raw data from data/raw/images in a tuple of tuple(train_df, test_df)
-    """
+    """Returns raw data from data/raw/images in a tuple of tuple(train_df, test_df)"""
     base_path = pathlib.Path("data/raw/images")
     raw_test_flip = get_data_path_from_dir(base_path / r"testing/flip")
     raw_test_notflip = get_data_path_from_dir(base_path / r"testing/notflip")
     raw_train_flip = get_data_path_from_dir(base_path / r"training/flip")
     raw_train_notflip = get_data_path_from_dir(base_path / r"training/notflip")
-    train_df = pd.DataFrame({
-        "images": pd.concat([raw_train_flip, raw_train_notflip], ignore_index=True),
-        "labels": pd.concat([pd.Series(1, index=raw_train_flip.index), pd.Series(0, index=raw_train_notflip.index)], ignore_index=True)
-        })
-    test_df = pd.DataFrame({
-        "images": pd.concat([raw_test_flip, raw_test_notflip], ignore_index=True),
-        "labels": pd.concat([pd.Series(1, index=raw_test_flip.index), pd.Series(0, index=raw_test_notflip.index)], ignore_index=True)
-        })
+    train_df = pd.DataFrame(
+        {
+            "images": pd.concat([raw_train_flip, raw_train_notflip], ignore_index=True),
+            "labels": pd.concat(
+                [
+                    pd.Series(1, index=raw_train_flip.index),
+                    pd.Series(0, index=raw_train_notflip.index),
+                ],
+                ignore_index=True,
+            ),
+        }
+    )
+    test_df = pd.DataFrame(
+        {
+            "images": pd.concat([raw_test_flip, raw_test_notflip], ignore_index=True),
+            "labels": pd.concat(
+                [
+                    pd.Series(1, index=raw_test_flip.index),
+                    pd.Series(0, index=raw_test_notflip.index),
+                ],
+                ignore_index=True,
+            ),
+        }
+    )
 
     return train_df, test_df
 
 
 class LazyImageDataset(Dataset):
     def __init__(self, image_paths, labels, transform=None):
-        """
-        will lazily store and load images
-        """
+        """Will lazily store and load images"""
         self.image_paths = list(image_paths)
         self.labels = list(labels)
         self.transform = transform
@@ -58,11 +69,11 @@ class LazyImageDataset(Dataset):
             raise FileNotFoundError(f"Failed to load image at: {img_path}")
 
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        
+
         label = self.labels[index]
 
         # Apply transforms
         if self.transform:
             augmented = self.transform(image=image)
-            image = augmented['image']
+            image = augmented["image"]
         return image, torch.tensor(label, dtype=torch.long)

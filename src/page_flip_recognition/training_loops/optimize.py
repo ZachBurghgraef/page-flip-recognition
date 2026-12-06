@@ -2,6 +2,7 @@ import optuna
 
 from page_flip_recognition.training_loops.objective import build_objective
 
+
 def run_optimization(config: dict, data_module, model):
     study = optuna.create_study(
         study_name=config["study_name"],
@@ -17,4 +18,4 @@ def run_optimization(config: dict, data_module, model):
 
     print(f"Best trial: {study.best_trial.number}")
     print(f"Best value: {study.best_value}")
-    print(f"MLflow run:", study.best_trial.user_attrs["mlflow_run_id"])
+    print("MLflow run:", study.best_trial.user_attrs["mlflow_run_id"])

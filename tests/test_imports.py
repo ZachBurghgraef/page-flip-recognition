@@ -5,6 +5,7 @@ import pytest
 
 import page_flip_recognition
 
+
 def _skip_unimportable(name):
     """Keep walking past a subpackage that fails to import; its own case reports the failure."""
 

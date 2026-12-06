@@ -32,14 +32,12 @@ def train_model(config: dict, data_module, model, run_name: str | None = None):
         ],
         deterministic=False,
         log_every_n_steps=10,
-        default_root_dir="outputs/checkpoints"
+        default_root_dir="outputs/checkpoints",
     )
 
     data_module = data_module(**config)
 
-    model = model(
-        **config
-    )
+    model = model(**config)
 
     trainer.fit(model, datamodule=data_module)
 
