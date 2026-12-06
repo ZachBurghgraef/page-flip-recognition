@@ -1,3 +1,5 @@
+"""The Data Pipelines that turn a Frame into model input, built with Albumentations."""
+
 import albumentations as A
 from albumentations.pytorch import ToTensorV2
 

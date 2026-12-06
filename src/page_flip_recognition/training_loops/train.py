@@ -1,9 +1,22 @@
+"""Train one model and report its best validation score."""
+
+from typing import Any
+
 import lightning as L
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import MLFlowLogger
 
 
-def train_model(config: dict, data_module, model, run_name: str | None = None):
+def train_model(
+    config: dict[str, Any],
+    data_module: type[L.LightningDataModule],
+    model: type[L.LightningModule],
+    run_name: str | None = None,
+) -> tuple[float, str, str | None]:
+    """Train with early stopping on val_loss, logging to MLflow.
+
+    Return the best val_loss, the path of its checkpoint, and the MLflow run id.
+    """
     logger = MLFlowLogger(
         experiment_name=config["experiment_name"],
         tracking_uri=config["tracking_uri"],
@@ -43,6 +56,7 @@ def train_model(config: dict, data_module, model, run_name: str | None = None):
 
     best_score = checkpoint.best_model_score
     if best_score is None:
-        raise RuntimeError("Finished Training without a validation score")
+        msg = "Finished Training without a validation score"
+        raise RuntimeError(msg)
 
     return float(best_score), checkpoint.best_model_path, logger.run_id

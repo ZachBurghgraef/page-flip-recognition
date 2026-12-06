@@ -1,3 +1,5 @@
+"""A small convolutional Architecture for classifying a Frame as Flip or Not-flip."""
+
 import lightning as L
 import torch
 import torch.nn.functional as F
@@ -6,14 +8,18 @@ from torchmetrics.classification import BinaryAccuracy, BinaryPrecision, BinaryR
 
 
 class TestingNet(L.LightningModule):
+    """Three conv blocks and a dense head that output one Flip logit per Frame."""
+
     def __init__(
         self,
         in_channels: int = 1,
         hidden_size: int = 128,
         dropout_rate: float = 0.25,
-        learning_rate: float = 1e-3,
-        weight_decay: float = 1e-4,
-    ):
+        # Read through self.hparams, which save_hyperparameters() fills in.
+        learning_rate: float = 1e-3,  # noqa: ARG002
+        weight_decay: float = 1e-4,  # noqa: ARG002
+    ) -> None:
+        """Build the network; every argument is saved as a hyperparameter."""
         super().__init__()
         self.save_hyperparameters()
 
@@ -47,10 +53,15 @@ class TestingNet(L.LightningModule):
         self.val_recall = BinaryRecall()
         self.val_prec = BinaryPrecision()
 
-    def forward(self, features):
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """Return one Flip logit per Frame in the batch."""
         return self.network(features)
 
-    def _shared_step(self, batch, stage: str):
+    def _shared_step(
+        self,
+        batch: tuple[torch.Tensor, torch.Tensor],
+        stage: str,
+    ) -> torch.Tensor:
         features, targets = batch
         logits = self(features)
 
@@ -96,13 +107,16 @@ class TestingNet(L.LightningModule):
 
         return loss
 
-    def training_step(self, batch, batch_idx):
+    def training_step(self, batch: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Return the training loss for one batch."""
         return self._shared_step(batch, "train")
 
-    def validation_step(self, batch, batch_idx):
+    def validation_step(self, batch: tuple[torch.Tensor, torch.Tensor]) -> None:
+        """Log validation loss, accuracy, recall and precision for one batch."""
         self._shared_step(batch, "val")
 
-    def configure_optimizers(self):
+    def configure_optimizers(self) -> torch.optim.Optimizer:
+        """Return AdamW with the saved learning rate and weight decay."""
         return torch.optim.AdamW(
             self.parameters(),
             lr=self.hparams.learning_rate,

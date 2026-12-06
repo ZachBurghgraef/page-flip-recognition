@@ -1,4 +1,12 @@
+"""Run the TestNet Study: tune TestingNet on the provider's Split."""
+
+import logging
+
+from page_flip_recognition.architectures.test_net import TestingNet
+from page_flip_recognition.data_loaders.training_helpers import PageFlipDataModule
 from page_flip_recognition.training_loops.optimize import run_optimization
+
+logging.basicConfig(level=logging.INFO)
 
 run_config = {
     "experiment_name": "TestNet_Early_Stop",
@@ -11,12 +19,7 @@ run_config = {
     "n_trials": 25,
 }
 
-from page_flip_recognition.architectures.test_net import TestingNet
-
 model = TestingNet
-
-
-from page_flip_recognition.data_loaders.training_helpers import PageFlipDataModule
 
 data_module = PageFlipDataModule
 

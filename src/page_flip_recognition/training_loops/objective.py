@@ -1,9 +1,21 @@
+"""The Optuna objective: one Trial of an Experiment."""
+
+from collections.abc import Callable
+from typing import Any
+
+import lightning as L
 import optuna
 
 from page_flip_recognition.training_loops.train import train_model
 
 
-def build_objective(base_config: dict, data_module, model):
+def build_objective(
+    base_config: dict[str, Any],
+    data_module: type[L.LightningDataModule],
+    model: type[L.LightningModule],
+) -> Callable[[optuna.Trial], float]:
+    """Return an objective that trains one Trial and returns its best val_loss."""
+
     def objective(trial: optuna.Trial) -> float:
         config = {
             **base_config,
