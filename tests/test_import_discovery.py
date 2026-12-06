@@ -63,7 +63,7 @@ def test_a_module_that_fails_to_import_fails_the_case_named_after_it(pytester, f
 
     result.assert_outcomes(passed=2, failed=1)
     result.stdout.fnmatch_lines(
-        ["FAILED test_imports.py::*[[]page_flip_recognition.broken[]]"]
+        ["FAILED test_imports.py::*[[]page_flip_recognition.broken[]]*"]
     )
 
 
@@ -79,4 +79,4 @@ def test_a_subpackage_that_fails_to_import_fails_its_own_case_only(pytester, fak
     result = pytester.runpytest_subprocess("-rf")
 
     result.assert_outcomes(passed=2, failed=1)
-    result.stdout.fnmatch_lines(["FAILED test_imports.py::*[[]page_flip_recognition.broken[]]"])
+    result.stdout.fnmatch_lines(["FAILED test_imports.py::*[[]page_flip_recognition.broken[]]*"])
