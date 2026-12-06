@@ -1,6 +1,6 @@
 import optuna
 
-from src.training_loops.objective import build_objective
+from page_flip_recognition.training_loops.objective import build_objective
 
 def run_optimization(config: dict, data_module, model):
     study = optuna.create_study(

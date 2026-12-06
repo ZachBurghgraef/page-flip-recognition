@@ -9,7 +9,6 @@ import pathlib
 from torch.utils.data import Dataset, DataLoader
 import torch
 
-from data_loaders.processing_pipelines import training_transform
 
 # assuming running from root
 
@@ -68,32 +67,3 @@ class LazyImageDataset(Dataset):
             augmented = self.transform(image=image)
             image = augmented['image']
         return image, torch.tensor(label, dtype=torch.long)
-
-
-
-if __name__ == '__main__':
-    # Add this line right below your imports
-    torch.multiprocessing.set_sharing_strategy('file_system')
-
-    # load pipeline
-    train_df, test_df = get_raw_data()
-
-    # making a dataset
-    train_dataset = LazyImageDataset(image_paths=train_df['images'], labels=train_df['labels'], transform=training_transform)
-
-    # making a data loader
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=32,
-        shuffle=True,
-        num_workers=4,
-        pin_memory=True
-    )
-
-    # Training loop
-    i = 0
-    for images, labels in train_loader:
-        print(i)
-        i += 1
-        print(images.shape)
-        print(labels.shape)
