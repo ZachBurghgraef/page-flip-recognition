@@ -6,9 +6,8 @@ import cv2
 import os
 import sys
 import pathlib
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 import torch
-
 
 # assuming running from root
 
