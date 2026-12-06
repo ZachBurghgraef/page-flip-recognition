@@ -1,9 +1,12 @@
 name: CI
 
+# pull_request tests each PR merged into its base branch; push tests every
+# pushed branch as-is, including direct pushes that have no PR. A branch with
+# an open PR therefore gets both runs on each push.
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ["**"]
 
 concurrency:
   group: ci-${{ github.ref }}
