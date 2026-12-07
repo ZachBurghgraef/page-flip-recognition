@@ -9,8 +9,14 @@ import pathlib
 import pandas as pd
 import pytest
 
-from page_flip_recognition.source_dataset import ingest_source_dataset, manifest_hash
+from page_flip_recognition.source_dataset import (
+    NoFramesFoundError,
+    default_store_root,
+    ingest_source_dataset,
+    manifest_hash,
+)
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "source_dataset"
 # Six fixture Frames, two of them with the same content.
 DISTINCT_FRAME_FILES = 5
@@ -166,14 +172,21 @@ def test_manifest_hash_is_pinned_for_the_fixture(store_root: pathlib.Path) -> No
     )
 
 
-def test_store_root_defaults_to_outputs_frame_store(
+def test_default_store_root_is_under_the_repo_root_not_the_working_dir(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Without a store root, Frames go to `outputs/frame-store/` in the working dir."""
+    """Running from another directory still finds the one shared frame store."""
     monkeypatch.chdir(tmp_path)
 
-    ingest_source_dataset(FIXTURE)
+    assert default_store_root() == REPO_ROOT / "outputs" / "frame-store"
 
-    assert (
-        len(_stored_files(tmp_path / "outputs" / "frame-store")) == DISTINCT_FRAME_FILES
-    )
+
+def test_a_source_with_no_frames_raises(
+    tmp_path: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """An empty Source Dataset raises an error naming the folder, not a KeyError."""
+    empty = tmp_path / "empty-source"
+    (empty / "training" / "flip").mkdir(parents=True)
+
+    with pytest.raises(NoFramesFoundError, match="empty-source"):
+        ingest_source_dataset(empty, store_root)

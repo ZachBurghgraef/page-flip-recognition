@@ -9,8 +9,7 @@ import shutil
 
 import pandas as pd
 
-DEFAULT_STORE_ROOT = pathlib.Path("outputs/frame-store")
-LABELS = {"flip": "Flip", "notflip": "Not-flip"}
+LABEL_BY_FOLDER = {"flip": "Flip", "notflip": "Not-flip"}
 MANIFEST_COLUMNS = [
     "file_hash",
     "original_path",
@@ -19,6 +18,22 @@ MANIFEST_COLUMNS = [
     "frame_index",
     "provider_set",
 ]
+
+
+class NoFramesFoundError(ValueError):
+    """The Source Dataset folder holds no Frames."""
+
+
+def default_store_root() -> pathlib.Path:
+    """Return `outputs/frame-store/` under the repo root, whatever the working dir.
+
+    The repo root is the nearest folder above this module holding `pyproject.toml`.
+    """
+    for folder in pathlib.Path(__file__).resolve().parents:
+        if (folder / "pyproject.toml").is_file():
+            return folder / "outputs" / "frame-store"
+    msg = f"No pyproject.toml above {__file__}; pass store_root explicitly."
+    raise FileNotFoundError(msg)
 
 
 def _store_frame(path: pathlib.Path, store_root: pathlib.Path) -> str:
@@ -38,9 +53,14 @@ def _store_frame(path: pathlib.Path, store_root: pathlib.Path) -> str:
 
 def ingest_source_dataset(
     source_root: pathlib.Path,
-    store_root: pathlib.Path = DEFAULT_STORE_ROOT,
+    store_root: pathlib.Path | None = None,
 ) -> pd.DataFrame:
-    """Store every Frame under `source_root` once and return the manifest."""
+    """Store every Frame under `source_root` once and return the manifest.
+
+    `store_root` defaults to `default_store_root()`.
+    """
+    if store_root is None:
+        store_root = default_store_root()
     rows = []
     for path in sorted(source_root.glob("*/*/*.jpg")):
         relative = path.relative_to(source_root)
@@ -50,12 +70,15 @@ def ingest_source_dataset(
             {
                 "file_hash": _store_frame(path, store_root),
                 "original_path": relative.as_posix(),
-                "label": LABELS[label_folder],
+                "label": LABEL_BY_FOLDER[label_folder],
                 "recording_id": f"{label_folder}/{prefix}",
                 "frame_index": int(index),
                 "provider_set": provider_set,
             }
         )
+    if not rows:
+        msg = f"No Frames found in {source_root}"
+        raise NoFramesFoundError(msg)
     return pd.DataFrame(rows)
 
 
