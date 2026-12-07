@@ -5,6 +5,7 @@ Each test copies test_imports.py next to a throwaway package that is also named
 put first on PYTHONPATH so it shadows the real one.
 """
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -14,23 +15,31 @@ pytest_plugins = ["pytester"]
 SMOKE_TEST = Path(__file__).with_name("test_imports.py")
 
 
+WriteFakePackage = Callable[[dict[str, str]], None]
+
+
 @pytest.fixture
-def fake_package(pytester, monkeypatch):
+def write_fake_package(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> WriteFakePackage:
     """Return a function that writes a fake package, given as {file path: source}."""
     monkeypatch.setenv("PYTHONPATH", str(pytester.path))
     pytester.makepyfile(test_imports=SMOKE_TEST.read_text())
 
-    def write(files):
-        for relative, source in files.items():
-            path = pytester.path / relative
+    def write_files(sources_by_path: dict[str, str]) -> None:
+        for path_in_package, source in sources_by_path.items():
+            path = pytester.path / path_in_package
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source)
 
-    return write
+    return write_files
 
 
-def test_every_module_in_the_package_is_collected(pytester, fake_package):
-    fake_package(
+def test_every_module_in_the_package_is_collected(
+    pytester: pytest.Pytester, write_fake_package: WriteFakePackage
+) -> None:
+    """Each module and subpackage gets exactly one case, named after it."""
+    write_fake_package(
         {
             "page_flip_recognition/__init__.py": "",
             "page_flip_recognition/top.py": "",
@@ -41,21 +50,34 @@ def test_every_module_in_the_package_is_collected(pytester, fake_package):
 
     result = pytester.runpytest_subprocess("--collect-only", "-q")
 
+    case = "test_imports.py::test_module_imports_from_package_root"
     collected = {line for line in result.outlines if "::" in line}
     assert collected == {
-        "test_imports.py::test_module_imports_from_package_root[page_flip_recognition]",
-        "test_imports.py::test_module_imports_from_package_root[page_flip_recognition.sub]",
-        "test_imports.py::test_module_imports_from_package_root[page_flip_recognition.sub.inner]",
-        "test_imports.py::test_module_imports_from_package_root[page_flip_recognition.top]",
+        f"{case}[page_flip_recognition]",
+        f"{case}[page_flip_recognition.sub]",
+        f"{case}[page_flip_recognition.sub.inner]",
+        f"{case}[page_flip_recognition.top]",
     }
 
 
-def test_a_module_that_fails_to_import_fails_the_case_named_after_it(pytester, fake_package):
-    fake_package(
+@pytest.mark.parametrize(
+    "broken_file",
+    [
+        pytest.param("page_flip_recognition/broken.py", id="module"),
+        pytest.param("page_flip_recognition/broken/__init__.py", id="subpackage"),
+    ],
+)
+def test_a_module_that_fails_to_import_fails_only_its_own_case(
+    pytester: pytest.Pytester,
+    write_fake_package: WriteFakePackage,
+    broken_file: str,
+) -> None:
+    """A broken module or subpackage fails the case named after it; others pass."""
+    write_fake_package(
         {
             "page_flip_recognition/__init__.py": "",
             "page_flip_recognition/healthy.py": "",
-            "page_flip_recognition/broken.py": "raise RuntimeError('broken on import')",
+            broken_file: "raise RuntimeError('broken on import')",
         }
     )
 
@@ -65,18 +87,3 @@ def test_a_module_that_fails_to_import_fails_the_case_named_after_it(pytester, f
     result.stdout.fnmatch_lines(
         ["FAILED test_imports.py::*[[]page_flip_recognition.broken[]]*"]
     )
-
-
-def test_a_subpackage_that_fails_to_import_fails_its_own_case_only(pytester, fake_package):
-    fake_package(
-        {
-            "page_flip_recognition/__init__.py": "",
-            "page_flip_recognition/healthy.py": "",
-            "page_flip_recognition/broken/__init__.py": "raise RuntimeError('broken on import')",
-        }
-    )
-
-    result = pytester.runpytest_subprocess("-rf")
-
-    result.assert_outcomes(passed=2, failed=1)
-    result.stdout.fnmatch_lines(["FAILED test_imports.py::*[[]page_flip_recognition.broken[]]*"])

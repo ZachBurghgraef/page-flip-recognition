@@ -13,6 +13,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Lint and format check. Only the dev group is installed (no torch), so the
+  # ruff version comes from uv.lock and the job stays fast.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12.15"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Lint
+        run: uv run --frozen --only-group dev ruff check --output-format github .
+
+      - name: Check formatting
+        if: success() || failure()
+        run: uv run --frozen --only-group dev ruff format --check .
+
   pytest:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
