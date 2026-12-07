@@ -223,3 +223,19 @@ def test_recordings_are_counted_per_label_across_provider_sets(
         "Flip": 3,
         "Not-flip": 2,
     }
+
+
+def test_a_failed_write_leaves_no_frame_and_no_temp_file(
+    store_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the disk fails mid-write, nothing half-written is left in the store."""
+
+    def failing_fsync(_fd: int) -> None:
+        raise OSError(5, "simulated I/O error")
+
+    monkeypatch.setattr("os.fsync", failing_fsync)
+
+    with pytest.raises(OSError, match="simulated I/O error"):
+        ingest_source_dataset(FIXTURE, store_root)
+
+    assert _stored_files(store_root) == []

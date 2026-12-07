@@ -4,11 +4,14 @@ See ADR 0001: every Dataset Variant is a manifest over Frame files stored once.
 """
 
 import hashlib
+import os
 import pathlib
-import shutil
+import tempfile
 
 import pandas as pd
 
+# rw-r--r--, as shutil.copyfile gave before (mkstemp creates files as 0600).
+STORED_FRAME_MODE = 0o644
 LABEL_BY_FOLDER = {"flip": "Flip", "notflip": "Not-flip"}
 MANIFEST_COLUMNS = [
     "file_hash",
@@ -36,18 +39,45 @@ def default_store_root() -> pathlib.Path:
     raise FileNotFoundError(msg)
 
 
+def _write_durably(target: pathlib.Path, data: bytes) -> None:
+    """Write `data` to `target` so that `target` is never seen half-written.
+
+    The bytes go to a uniquely named temp file in the same folder, are fsynced,
+    then renamed over `target`; the folder is fsynced so the rename survives a
+    crash. See docs/research/frame-store-integrity.md, section 6.2.
+    """
+    fd, partial_name = tempfile.mkstemp(
+        dir=target.parent, prefix=f".{target.name}.", suffix=".partial"
+    )
+    partial = pathlib.Path(partial_name)
+    try:
+        with os.fdopen(fd, "wb") as partial_file:
+            partial_file.write(data)
+            partial_file.flush()
+            os.fsync(partial_file.fileno())
+        partial.chmod(STORED_FRAME_MODE)
+        partial.replace(target)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    folder_fd = os.open(target.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder_fd)
+    finally:
+        os.close(folder_fd)
+
+
 def _store_frame(path: pathlib.Path, store_root: pathlib.Path) -> str:
     """Copy one Frame into the store unless its content is already there.
 
-    Return its sha256.
+    The bytes stored are the bytes hashed, read once. Return their sha256.
     """
-    file_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    data = path.read_bytes()
+    file_hash = hashlib.sha256(data).hexdigest()
     target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
     if not target.exists():
         target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(f"{target.name}.partial")
-        shutil.copyfile(path, partial)
-        partial.replace(target)
+        _write_durably(target, data)
     return file_hash
 
 
