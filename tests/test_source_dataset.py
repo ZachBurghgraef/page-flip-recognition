@@ -1,13 +1,15 @@
 """Ingest the Source Dataset into the frame store and hash its manifest.
 
-Every test runs on the tiny generated tree in `tests/fixtures/source_dataset`
-(see `make_source_dataset.py` there), never on the real data.
+Tests run on the tiny committed tree in `tests/fixtures/source_dataset` (see
+`make_source_dataset.py` there) or on noise trees written by `noise_images`,
+never on the real data.
 """
 
 import pathlib
 
 import pandas as pd
 import pytest
+from noise_images import write_noise_images
 
 from page_flip_recognition.source_dataset import (
     NoFramesFoundError,
@@ -190,3 +192,34 @@ def test_a_source_with_no_frames_raises(
 
     with pytest.raises(NoFramesFoundError, match="empty-source"):
         ingest_source_dataset(empty, store_root)
+
+
+def test_recordings_are_counted_per_label_across_provider_sets(
+    tmp_path: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """A prefix shared across sets is one Recording; across labels it is two."""
+    frames_per_recording = 3
+    recordings = {
+        "flip": ["0001", "0002", "0003"],
+        "notflip": ["0001", "0004"],
+    }
+    paths = [
+        f"{provider_set}/{label_folder}/{prefix}_{index:09d}.jpg"
+        for label_folder, prefixes in recordings.items()
+        for prefix in prefixes
+        for provider_set in ("training", "testing")
+        for index in range(frames_per_recording)
+    ]
+    source = tmp_path / "source"
+    write_noise_images(source, paths)
+
+    manifest = ingest_source_dataset(source, store_root)
+
+    n_recordings = sum(len(prefixes) for prefixes in recordings.values())
+    assert len(manifest) == len(paths)
+    # flip/0001 and notflip/0001 are two Recordings, so none collapse.
+    assert manifest.recording_id.nunique() == n_recordings
+    assert manifest.groupby("label").recording_id.nunique().to_dict() == {
+        "Flip": 3,
+        "Not-flip": 2,
+    }
