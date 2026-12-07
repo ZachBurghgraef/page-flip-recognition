@@ -1,0 +1,179 @@
+"""Ingest the Source Dataset into the frame store and hash its manifest.
+
+Every test runs on the tiny generated tree in `tests/fixtures/source_dataset`
+(see `make_source_dataset.py` there), never on the real data.
+"""
+
+import pathlib
+
+import pandas as pd
+import pytest
+
+from page_flip_recognition.source_dataset import ingest_source_dataset, manifest_hash
+
+FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "source_dataset"
+# Six fixture Frames, two of them with the same content.
+DISTINCT_FRAME_FILES = 5
+
+
+@pytest.fixture
+def store_root(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Give each test an empty frame store."""
+    return tmp_path / "frame-store"
+
+
+def test_manifest_has_one_row_per_frame(store_root: pathlib.Path) -> None:
+    """A Frame's label, Recording, frame index and provider set come from its path."""
+    manifest = ingest_source_dataset(FIXTURE, store_root)
+
+    rows = {
+        row.original_path: (
+            row.label,
+            row.recording_id,
+            row.frame_index,
+            row.provider_set,
+        )
+        for row in manifest.itertuples()
+    }
+    assert rows == {
+        "training/flip/0001_000000001.jpg": ("Flip", "flip/0001", 1, "training"),
+        "training/flip/0001_000000002.jpg": ("Flip", "flip/0001", 2, "training"),
+        "training/flip/0005_000000003.jpg": ("Flip", "flip/0005", 3, "training"),
+        "training/notflip/0005_000000001.jpg": (
+            "Not-flip",
+            "notflip/0005",
+            1,
+            "training",
+        ),
+        "testing/flip/0001_000000004.jpg": ("Flip", "flip/0001", 4, "testing"),
+        "testing/notflip/0005_000000002.jpg": (
+            "Not-flip",
+            "notflip/0005",
+            2,
+            "testing",
+        ),
+    }
+
+
+def _stored_files(store_root: pathlib.Path) -> list[pathlib.Path]:
+    return sorted(p for p in store_root.rglob("*") if p.is_file())
+
+
+def test_identical_frames_are_stored_once(store_root: pathlib.Path) -> None:
+    """Six Frames, two with the same content: five stored files, keyed by sha256."""
+    manifest = ingest_source_dataset(FIXTURE, store_root)
+
+    hashes = dict(zip(manifest.original_path, manifest.file_hash, strict=True))
+    # Expected values from `sha256sum` over the fixture files.
+    white = "f6172e7b0b0da8cd1c0f7beb28f1a3e18a9e7f4d38449436d998ea4c8556c008"
+    assert hashes["training/notflip/0005_000000001.jpg"] == white
+    assert hashes["testing/notflip/0005_000000002.jpg"] == white
+    assert hashes["training/flip/0001_000000001.jpg"] == (
+        "b17d85ca321e9949c95e6a85e5a1bfb8c075ef41740794250207534f7619f454"
+    )
+
+    stored = _stored_files(store_root)
+    assert len(stored) == DISTINCT_FRAME_FILES
+    source_contents = {p.read_bytes() for p in FIXTURE.rglob("*.jpg")}
+    assert {p.read_bytes() for p in stored} == source_contents
+
+
+def _snapshot(root: pathlib.Path) -> dict[pathlib.Path, tuple[bytes, int]]:
+    """Every file under `root` with its content and modification time."""
+    return {
+        p.relative_to(root): (p.read_bytes(), p.stat().st_mtime_ns)
+        for p in root.rglob("*")
+        if p.is_file()
+    }
+
+
+def test_ingesting_twice_changes_nothing(store_root: pathlib.Path) -> None:
+    """A second ingest adds no files, rewrites none, and returns the same manifest."""
+    first = ingest_source_dataset(FIXTURE, store_root)
+    store_after_first = _snapshot(store_root)
+
+    second = ingest_source_dataset(FIXTURE, store_root)
+
+    assert _snapshot(store_root) == store_after_first
+    assert second.equals(first)
+
+
+def test_source_folder_is_never_modified(store_root: pathlib.Path) -> None:
+    """The Source Dataset is read, never written."""
+    before = _snapshot(FIXTURE)
+
+    ingest_source_dataset(FIXTURE, store_root)
+
+    assert _snapshot(FIXTURE) == before
+
+
+def test_manifest_hash_ignores_row_order(store_root: pathlib.Path) -> None:
+    """The hash is over the manifest's content, not the order rows arrive in."""
+    manifest = ingest_source_dataset(FIXTURE, store_root)
+    shuffled = manifest.sample(frac=1, random_state=0).reset_index(drop=True)
+
+    assert manifest_hash(shuffled) == manifest_hash(manifest)
+
+
+def _large_manifest(n_rows: int) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "file_hash": [f"{i:064x}" for i in range(n_rows)],
+            "original_path": [f"training/flip/0001_{i:09d}.jpg" for i in range(n_rows)],
+            "label": "Flip",
+            "recording_id": "flip/0001",
+            "frame_index": range(n_rows),
+            "provider_set": "training",
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("column", "new_value"),
+    [
+        ("file_hash", "f" * 64),
+        ("original_path", "testing/flip/0001_999999999.jpg"),
+        ("label", "Not-flip"),
+        ("recording_id", "flip/0002"),
+        ("frame_index", 999_999_999),
+        ("provider_set", "testing"),
+    ],
+)
+@pytest.mark.parametrize("row", [0, 5_000, 11_999])
+def test_manifest_hash_changes_when_any_one_row_changes(
+    row: int, column: str, new_value: object
+) -> None:
+    """Every field of every row counts, past the 10,000 rows MLflow's digest reads."""
+    manifest = _large_manifest(12_000)
+    changed = manifest.copy()
+    changed.loc[row, column] = new_value
+
+    assert manifest_hash(changed) != manifest_hash(manifest)
+
+
+def test_manifest_hash_is_pinned_for_the_fixture(store_root: pathlib.Path) -> None:
+    """The hash is stable across runs and machines.
+
+    The expected value is `sha256sum` over the canonical CSV written out by hand:
+    header `file_hash,original_path,label,recording_id,frame_index,provider_set`,
+    then one row per fixture Frame sorted by those columns, each line ending in
+    a Unix newline. If this changes, every logged dataset digest changes with it.
+    """
+    manifest = ingest_source_dataset(FIXTURE, store_root)
+
+    assert manifest_hash(manifest) == (
+        "3fe599f452b0f541cde2035b0cd8c4b0b43d1bbb7c7d5c61883fea89e83a2d03"
+    )
+
+
+def test_store_root_defaults_to_outputs_frame_store(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a store root, Frames go to `outputs/frame-store/` in the working dir."""
+    monkeypatch.chdir(tmp_path)
+
+    ingest_source_dataset(FIXTURE)
+
+    assert (
+        len(_stored_files(tmp_path / "outputs" / "frame-store")) == DISTINCT_FRAME_FILES
+    )
