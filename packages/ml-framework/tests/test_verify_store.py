@@ -161,6 +161,31 @@ def test_files_that_are_not_items_are_reported_as_unknown_and_kept(
     assert snapshot_files(store_root) == before
 
 
+def test_a_folder_inside_a_shard_is_unknown_and_the_scrub_goes_on(
+    store_root: pathlib.Path,
+) -> None:
+    """A folder where an Item should be is reported, and doesn't stop the scrub.
+
+    It sorts between two corrupt Items: both are still found and quarantined,
+    so the scrub never stops part-way with only some of them moved.
+    """
+    first, second = (stored_path(store_root, h, ".jpg") for h in (ITEM_ONE, ITEM_TWO))
+    tamper(first, b"item 0ne")
+    tamper(second, b"item tw0")
+    folder = first.with_name(f"{ITEM_THREE}.jpg")
+    folder.mkdir()
+
+    report = verify_store(store_root)
+
+    quarantine = store_root / "quarantine"
+    assert report.corrupt == (
+        (first, quarantine / f"{ITEM_ONE}.jpg"),
+        (second, quarantine / f"{ITEM_TWO}.jpg"),
+    )
+    assert report.unknown == (folder,)
+    assert folder.is_dir()
+
+
 # The command line
 
 

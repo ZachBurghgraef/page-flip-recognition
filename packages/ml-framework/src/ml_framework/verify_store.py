@@ -51,6 +51,24 @@ class StoreReport:
         return not self.corrupt and not self.missing
 
 
+def _walk(store_root: pathlib.Path) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
+    """Split what's under `store_root`, quarantine aside, into two sorted lists.
+
+    First everything inside a shard folder (`<two hex digits>/`), then
+    everything else directly under the root.
+    """
+    in_shards = []
+    elsewhere = []
+    for entry in sorted(store_root.iterdir()):
+        if entry.name == QUARANTINE:
+            continue
+        if entry.is_dir() and SHARD_NAME.fullmatch(entry.name) is not None:
+            in_shards.extend(sorted(entry.iterdir()))
+        else:
+            elsewhere.append(entry)
+    return in_shards, elsewhere
+
+
 def verify_store(
     store_root: pathlib.Path, file_hashes: Iterable[str] | None = None
 ) -> StoreReport:
@@ -69,24 +87,20 @@ def verify_store(
         raise FileNotFoundError(msg)
     corrupt = []
     stray_temps = []
-    unknown = []
+    in_shards, unknown = _walk(store_root)
     intact = {}
-    for entry in sorted(store_root.iterdir()):
-        if entry.name == QUARANTINE:
-            continue
-        if not entry.is_dir() or SHARD_NAME.fullmatch(entry.name) is None:
-            unknown.append(entry)
-            continue
-        for stored in sorted(entry.iterdir()):
-            if stored.name.endswith(PARTIAL_SUFFIX):
-                stored.unlink()
-                stray_temps.append(stored)
-            elif name_hash(stored) is None:
-                unknown.append(stored)
-            elif content_matches_name(stored):
-                intact[name_hash(stored)] = stored
-            else:
-                corrupt.append((stored, quarantine(stored, store_root)))
+    for stored in in_shards:
+        if not stored.is_file():
+            unknown.append(stored)
+        elif stored.name.endswith(PARTIAL_SUFFIX):
+            stored.unlink()
+            stray_temps.append(stored)
+        elif name_hash(stored) is None:
+            unknown.append(stored)
+        elif content_matches_name(stored):
+            intact[name_hash(stored)] = stored
+        else:
+            corrupt.append((stored, quarantine(stored, store_root)))
     missing = orphans = ()
     if file_hashes is not None:
         wanted = set(file_hashes)
