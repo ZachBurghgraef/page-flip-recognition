@@ -2,10 +2,40 @@
 
 Detects whether a phone-camera image of a document shows a page being flipped. The training setup is meant to work as a reusable model CI/CD loop: improve the data, retrain, validate, promote.
 
+## Framework
+
+**ML Framework**:
+The **Project**-independent machinery for storing data, versioning **Dataset Variants** and running **Experiments**. **Projects** plug into it; it never names any one **Project**'s data.
+_Avoid_: ML server, ML system, pipeline, platform
+
+**Item**:
+One stored data file that a **Dataset Variant** is built from, such as one image or one measurement file.
+_Avoid_: sample, example, data point
+
+**Group**:
+A set of **Items** that must stay together in one set of a **Split**, because they are near-duplicates or otherwise not independent, such as the **Items** taken from one recording or one physical sample. An **Item** with no declared **Group** is its own **Group**.
+_Avoid_: cluster, batch, sequence
+
+**Item Store**:
+Where a **Project** keeps each **Item** once, under the hash of its content. Each **Project** has its own.
+_Avoid_: frame store, file store, cache
+
+**Record**:
+One **Item**'s entry in a **Manifest**: its content hash and what is known about it, including its **Group**.
+_Avoid_: row, entry, sample
+
+**Manifest**:
+The list of **Records** that defines a **Source Dataset** or **Dataset Variant**. Its hash is that dataset's identity.
+_Avoid_: index, listing, catalogue
+
+**Wave**:
+A labelled portion of a **Source Dataset**'s **Items**, named by the **Project**, such as a top-up received later or one folder of a provider's own division. Every **Record** names its **Wave**.
+_Avoid_: batch, delivery, intake, cohort, drop
+
 ## Data
 
 **Frame**:
-A single image from a phone-camera recording of someone reading a document.
+This **Project**'s **Item**: a single image from a phone-camera recording of someone reading a document.
 _Avoid_: picture, sample, image (when the domain thing is meant)
 
 **Flip** / **Not-flip**:
@@ -13,35 +43,39 @@ The two labels a **Frame** can carry: a page is being turned, or it isn't.
 _Avoid_: positive/negative, 1/0
 
 **Recording**:
-One phone-camera video that a run of consecutive **Frames** was cut from. Neighbouring **Frames** of a **Recording** are near-duplicates.
+This **Project**'s **Group**: one phone-camera video that a run of consecutive **Frames** was cut from. Neighbouring **Frames** of a **Recording** are near-duplicates.
 _Avoid_: video, clip, sequence
 
 **Unit**:
-What one example in a **Dataset Variant** is: a single **Frame**, or a whole **Recording**. Two variants with different **Units** are different datasets even when they hold the same **Frames**, because they are counted and trained on differently.
+What one example in a **Dataset Variant** is: a single **Item**, or a whole **Group**. Two variants with different **Units** are different datasets even when they hold the same **Items**, because they are counted and trained on differently.
 _Avoid_: granularity, level, view
 
 **Source Dataset**:
-The **Frames** exactly as received, including the provider's own training/testing folders. It is never modified.
+The **Items** exactly as received, labelled by **Wave**. **Items** are only ever added, never changed.
 _Avoid_: raw data (when the versioned thing is meant), original dataset
 
 **Dataset Variant**:
-A separately tracked, versioned dataset derived from the **Source Dataset**, such as one with a different **Split** or with **Frames** added or relabelled. It stays a draft until it is **finalized**: locked, logged, and kept indefinitely. Only finalized variants feed an **Experiment**; any further change makes a new variant.
+A separately tracked, versioned dataset derived from the **Source Dataset**, such as one with a different **Split** or with **Items** added or relabelled. It stays a draft until it is **finalized**: locked, logged, and kept indefinitely. Only finalized variants feed an **Experiment**; any further change makes a new variant.
 _Avoid_: dataset version, processed data, copy
 
 **Split**:
-The assignment of every **Recording** in a **Dataset Variant** to the **Training set**, **Validation set** or **Test set**. The provider's split is one **Split**; the Recording-grouped split is another.
+The assignment of every **Item** in a **Dataset Variant** to the **Training set**, **Validation set** or **Test set**. A **grouped Split** keeps every **Group** within one set; any other **Split** leaks.
 _Avoid_: train/test folders
 
 **Training set** / **Validation set** / **Test set**:
 The **Test set** is carved off first and is unseen until a model is finished. The **Validation set** is taken out of what remains and drives early stopping, checkpoint choice and the **Study**. The **Training set** is the rest, and fits weights.
 _Avoid_: using "val" and "test" interchangeably, evaluation set
 
+**Holdout**:
+The **Waves** a **Project** names to form a **Split**'s **Test set**, instead of letting the **Test set** be drawn at random by **Group**. The other sets come from the remaining **Waves**.
+_Avoid_: fresh data, new-data set, a fourth set
+
 **Split Strategy**:
 The shape of a **Split**: 70/10/20, 60/20/20, or **Training set** + **Test set** with cross-validation. It is always chosen by a person. The **Dataset Profile** says which shapes give every label enough examples, counted in the variant's **Unit**, in every set.
 _Avoid_: split config, fold setup
 
 **Dataset Profile**:
-The measurements and flags computed for a **Dataset Variant** and stored with it: class balance, examples per set in its **Unit**, effective sample size, diversity, whether each **Split Strategy** is viable, an imbalance flag, and a leakage flag when any **Recording** appears in more than one set.
+The measurements and flags computed for a **Dataset Variant** and stored with it: class balance, examples per set in its **Unit**, effective sample size, diversity, whether each **Split Strategy** is viable, an imbalance flag, and a leakage flag when any **Group** appears in more than one set.
 _Avoid_: EDA (the activity, not the record), stats, report
 
 **Imbalance**:
@@ -49,7 +83,7 @@ A **Dataset Variant** is imbalanced when any class's share, counted in its **Uni
 _Avoid_: lopsided, skew
 
 **Data Pipeline**:
-The ordered set of **Pipeline Stages** that turns raw **Frames** into model inputs. It declares the input shape that every **Architecture** must accept.
+The ordered set of **Pipeline Stages** that turns raw **Items** into model inputs. It declares the input shape that every **Architecture** must accept.
 _Avoid_: transform, processing pipeline
 
 **Pipeline Stage**:
@@ -59,8 +93,8 @@ _Avoid_: transform, step, helper
 ## Modeling
 
 **Project**:
-A research question worked on through many **Experiments**, such as page-flip detection. **Experiments** are compared and a **Champion** is chosen at this level.
-_Avoid_: workspace, MLflow experiment
+A research question worked on through many **Experiments**, such as page-flip detection. It plugs its own data and choices into the **ML Framework**. **Experiments** are compared and a **Champion** is chosen at this level.
+_Avoid_: application, workspace, MLflow experiment
 
 **Architecture**:
 A distinct network family, such as a U-Net versus a PSPNet. It takes its input shape from the **Data Pipeline** and declares its own **Search Space**. Adding or repeating layers of the same family changes a hyperparameter, not the **Architecture**.
