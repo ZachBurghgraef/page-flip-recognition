@@ -1,4 +1,7 @@
-"""Build image Data Pipelines from the Project's ImageShape and augmentations."""
+"""A Data Pipeline computes its output shape from its versioned Pipeline Stages."""
+
+import json
+import pathlib
 
 import albumentations as A
 import numpy as np
@@ -6,32 +9,145 @@ import pytest
 
 from ml_framework.pipelines import (
     Channels,
+    DataPipeline,
     ImageShape,
-    inference_pipeline,
-    training_pipeline,
+    StageKind,
+    albumentations_stage,
+    grayscale,
+    image_source,
+    normalize,
+    resize,
 )
+from ml_framework.testing import write_noise_images
 
 
-def _rgb_image() -> np.ndarray:
-    return np.random.default_rng(0).integers(0, 256, (61, 83, 3), dtype=np.uint8)
+def test_the_output_shape_comes_from_the_preprocessing_stages() -> None:
+    """Grayscale then a 24x40 resize gives one channel of 24 rows and 40 columns."""
+    pipeline = DataPipeline(
+        [image_source(), grayscale(), resize(height=24, width=40), normalize()]
+    )
+
+    built = pipeline.build()
+
+    assert built.output_shape == ImageShape(
+        height=24, width=40, channels=Channels.GRAYSCALE
+    )
+
+
+def test_changing_the_resize_stage_alone_changes_the_output_shape() -> None:
+    """Without grayscale the three RGB channels stay; the size follows the resize."""
+    pipeline = DataPipeline([image_source(), resize(height=7, width=5), normalize()])
+
+    assert pipeline.build().output_shape == ImageShape(
+        height=7, width=5, channels=Channels.RGB
+    )
+
+
+def test_an_augmentation_that_changes_the_shape_is_rejected_at_build_time() -> None:
+    """Caught even with p=0, so chance never hides it; the error names the stage."""
+    crop = albumentations_stage(
+        A.CenterCrop,
+        kind=StageKind.AUGMENTATION,
+        version=1,
+        name="never_run_crop",
+        height=8,
+        width=8,
+        p=0.0,
+    )
+    pipeline = DataPipeline(
+        [image_source(), resize(height=24, width=40), crop, normalize()]
+    )
+
+    with pytest.raises(ValueError, match=r"never_run_crop.*\(24, 40, 3\)"):
+        pipeline.build()
+
+
+def test_training_runs_the_augmentations_and_evaluation_never_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A certain mirror shows up in training only; both give (C, H, W) tensors."""
+    [item] = write_noise_images(tmp_path, ["item.jpg"], size=(83, 61))
+    mirror = albumentations_stage(
+        A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=1.0
+    )
+    built = DataPipeline(
+        [image_source(), resize(height=24, width=40), mirror, normalize()]
+    ).build()
+
+    trained = built.training(item)
+    evaluated = built.evaluation(item)
+
+    assert tuple(evaluated.shape) == (3, 24, 40)
+    assert evaluated.dtype.is_floating_point
+    assert np.array_equal(trained.numpy(), evaluated.numpy()[:, :, ::-1])
+
+
+def _declared(*, height: int = 24, mirror_p: float = 0.5) -> DataPipeline:
+    mirror = albumentations_stage(
+        A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=mirror_p
+    )
+    return DataPipeline(
+        [image_source(), resize(height=height, width=40), mirror, normalize()]
+    )
+
+
+def test_the_description_lists_every_stage_in_order_as_json() -> None:
+    """Name, version, kind and params per stage, ready to log as a JSON artifact."""
+    description = json.loads(json.dumps(_declared().description()))
+
+    assert description == {
+        "stages": [
+            {"name": "image_source", "version": 1, "kind": "source", "params": {}},
+            {
+                "name": "resize",
+                "version": 1,
+                "kind": "preprocessing",
+                "params": {"height": 24, "width": 40},
+            },
+            {
+                "name": "HorizontalFlip",
+                "version": 1,
+                "kind": "augmentation",
+                "params": {"p": 0.5},
+            },
+            {
+                "name": "normalize",
+                "version": 1,
+                "kind": "preprocessing",
+                "params": {"mean": 0.5, "std": 0.5},
+            },
+        ]
+    }
+
+
+def test_the_same_declaration_always_has_the_same_hash() -> None:
+    """Two pipelines declared alike, built separately, share one hash."""
+    assert _declared().hash == _declared().hash
 
 
 @pytest.mark.parametrize(
-    "build",
-    [lambda shape: training_pipeline(shape, augmentations=[]), inference_pipeline],
+    "changed",
+    [
+        _declared(height=25),
+        _declared(mirror_p=0.4),
+        DataPipeline(
+            [
+                image_source(),
+                resize(height=24, width=40),
+                albumentations_stage(
+                    A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=2, p=0.5
+                ),
+                normalize(),
+            ]
+        ),
+    ],
+    ids=["preprocessing param", "augmentation param", "augmentation version"],
 )
-@pytest.mark.parametrize("channels", [Channels.GRAYSCALE, Channels.RGB])
-def test_a_pipeline_turns_an_rgb_image_into_a_tensor_of_the_requested_shape(
-    build: object, channels: Channels
+def test_changing_any_stage_version_or_param_changes_the_hash(
+    changed: DataPipeline,
 ) -> None:
-    """Any RGB image comes out as a float tensor of (channels, height, width)."""
-    shape = ImageShape(height=24, width=40, channels=channels)
-    pipeline = build(shape)  # type: ignore[operator]
-
-    tensor = pipeline(image=_rgb_image())["image"]
-
-    assert tuple(tensor.shape) == (int(channels), 24, 40)
-    assert tensor.dtype.is_floating_point
+    """Each changed declaration hashes differently from the original."""
+    assert changed.hash != _declared().hash
 
 
 def test_an_image_shape_only_has_grayscale_or_rgb_channels() -> None:
@@ -45,18 +161,3 @@ def test_a_shape_with_a_plain_channel_count_is_the_same_shape() -> None:
     assert ImageShape(height=8, width=8, channels=1) == ImageShape(  # type: ignore[arg-type]
         height=8, width=8, channels=Channels.GRAYSCALE
     )
-
-
-def test_training_runs_the_projects_augmentations_and_inference_never_does() -> None:
-    """A certain horizontal mirror shows up in training output, not in inference."""
-    shape = ImageShape(height=24, width=40, channels=Channels.RGB)
-    image = _rgb_image()
-
-    plain = inference_pipeline(shape)(image=image)["image"]
-    unaugmented = training_pipeline(shape, augmentations=[])(image=image)["image"]
-    mirrored = training_pipeline(shape, augmentations=[A.HorizontalFlip(p=1)])(
-        image=image
-    )["image"]
-
-    assert np.array_equal(unaugmented.numpy(), plain.numpy())
-    assert np.array_equal(mirrored.numpy(), plain.numpy()[:, :, ::-1])
