@@ -5,8 +5,10 @@ The Manifest needs `label`, `group` and `set` columns; `set` holds the Split.
 """
 
 import enum
+from collections.abc import Sequence
 from fractions import Fraction
 
+import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
@@ -199,3 +201,70 @@ def _examples(manifest: pd.DataFrame, unit: Unit, columns: list[str]) -> pd.Data
     if unit is Unit.ITEM:
         return manifest[columns]
     return manifest[[*columns, "group"]].drop_duplicates()
+
+
+def effective_sample_size(embeddings: np.ndarray, groups: Sequence[str]) -> float:
+    """Return n / (1 + (m - 1) * ICC): how many independent Items these are worth.
+
+    `groups` names each row's Group and m is the mean Group size. ICC is the
+    one-way random-effects intraclass correlation, ICC(1), with the variance of
+    every embedding dimension pooled (summed) and the estimate kept in [0, 1].
+    """
+    items = np.asarray(embeddings, dtype=float)
+    icc = intraclass_correlation(items, groups)
+    mean_group_size = len(items) / len(set(groups))
+    return float(len(items) / (1 + (mean_group_size - 1) * icc))
+
+
+def intraclass_correlation(embeddings: np.ndarray, groups: Sequence[str]) -> float:
+    """Return ICC(1) of `embeddings` grouped by `groups`, kept in [0, 1].
+
+    From one-way ANOVA over Groups of unequal size n_i: the between-Group
+    variance is (MSB - MSW) / n0, with n0 = (n - sum(n_i^2) / n) / (G - 1), and
+    ICC = between / (between + MSW). Squared distances are summed over the
+    embedding dimensions. One Item per Group gives 0; no variance within any
+    Group gives 1.
+    """
+    items = np.asarray(embeddings, dtype=float)
+    _, group_of_item, sizes = np.unique(
+        np.asarray(groups), return_inverse=True, return_counts=True
+    )
+    item_count, group_count = len(items), len(sizes)
+    if group_count < 2:  # noqa: PLR2004 - between-Group variance needs two Groups
+        msg = "The intraclass correlation needs at least two Groups"
+        raise ValueError(msg)
+    if group_count == item_count:
+        return 0.0
+    means = np.zeros((group_count, items.shape[1]))
+    np.add.at(means, group_of_item, items)
+    means /= sizes[:, None]
+    between_squares = float(
+        (sizes * ((means - items.mean(axis=0)) ** 2).sum(axis=1)).sum()
+    )
+    within_squares = float(((items - means[group_of_item]) ** 2).sum())
+    between_mean_square = between_squares / (group_count - 1)
+    within_mean_square = within_squares / (item_count - group_count)
+    n0 = (item_count - float((sizes**2).sum()) / item_count) / (group_count - 1)
+    between = max((between_mean_square - within_mean_square) / n0, 0.0)
+    if between + within_mean_square == 0:
+        return 1.0
+    return between / (between + within_mean_square)
+
+
+def vendi_score(embeddings: np.ndarray) -> float:
+    """Return the Vendi score: the effective number of distinct Items.
+
+    The exponential of the Shannon entropy of the eigenvalues of K / n, where K
+    is the cosine-similarity matrix. It is 1 when every Item points the same
+    way and n when all are orthogonal. The eigenvalues are taken from the
+    d x d matrix X^T X / n, which shares K / n's non-zero ones.
+    """
+    items = np.asarray(embeddings, dtype=float)
+    lengths = np.linalg.norm(items, axis=1, keepdims=True)
+    if np.any(lengths == 0):
+        msg = "An all-zero embedding has no direction"
+        raise ValueError(msg)
+    unit_items = items / lengths
+    eigenvalues = np.linalg.eigvalsh(unit_items.T @ unit_items / len(items))
+    eigenvalues = eigenvalues[eigenvalues > 0]
+    return float(np.exp(-(eigenvalues * np.log(eigenvalues)).sum()))
