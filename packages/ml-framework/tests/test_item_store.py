@@ -75,6 +75,61 @@ def test_stored_items_are_read_only(
     assert stat.S_IMODE(stored.stat().st_mode) == READ_ONLY_FOR_ALL
 
 
+def _tamper(stored: pathlib.Path, content: bytes) -> None:
+    """Overwrite a stored Item in place, as an accidental edit or bit rot would."""
+    stored.chmod(0o600)
+    stored.write_bytes(content)
+
+
+def test_an_overwritten_item_is_quarantined_and_repaired(
+    source: pathlib.Path, store_root: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Storing again re-checks the stored copy; a bad one is moved aside, rewritten."""
+    store_item(source / "a.jpg", store_root)
+    stored = store_root / ITEM_ONE[:2] / f"{ITEM_ONE}.jpg"
+    _tamper(stored, b"item 0ne")
+
+    assert store_item(source / "a.jpg", store_root) == ITEM_ONE
+
+    assert stored.read_bytes() == b"item one"
+    assert stat.S_IMODE(stored.stat().st_mode) == READ_ONLY_FOR_ALL
+    quarantined = snapshot_files(store_root / "quarantine")
+    assert [content for content, _ in quarantined.values()] == [b"item 0ne"]
+    (quarantined_name,) = quarantined
+    assert str(store_root / "quarantine" / quarantined_name) in caplog.text
+
+
+def test_a_truncated_item_is_quarantined_and_repaired(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """A stored Item cut short is caught the same way as one overwritten."""
+    store_item(source / "a.jpg", store_root)
+    stored = store_root / ITEM_ONE[:2] / f"{ITEM_ONE}.jpg"
+    _tamper(stored, b"item")
+
+    store_item(source / "a.jpg", store_root)
+
+    assert stored.read_bytes() == b"item one"
+    quarantined = snapshot_files(store_root / "quarantine")
+    assert [content for content, _ in quarantined.values()] == [b"item"]
+
+
+def test_quarantine_keeps_every_bad_copy(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """An Item that goes bad twice leaves both bad copies in quarantine."""
+    store_item(source / "a.jpg", store_root)
+    stored = store_root / ITEM_ONE[:2] / f"{ITEM_ONE}.jpg"
+    _tamper(stored, b"first bad copy")
+    store_item(source / "a.jpg", store_root)
+    _tamper(stored, b"second bad copy")
+    store_item(source / "a.jpg", store_root)
+
+    quarantined = snapshot_files(store_root / "quarantine")
+    contents = sorted(content for content, _ in quarantined.values())
+    assert contents == [b"first bad copy", b"second bad copy"]
+
+
 def test_storing_never_changes_the_source(
     source: pathlib.Path, store_root: pathlib.Path
 ) -> None:

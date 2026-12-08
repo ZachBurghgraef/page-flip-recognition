@@ -1,14 +1,21 @@
 """Keep each Item once, under the sha256 of its content (ADR 0001, ADR 0005).
 
 An Item Store lives at a root the Project chooses; there is no default. Each
-Item is stored at `<root>/<hash[:2]>/<hash><suffix>`, written durably, and never
-rewritten once there. See docs/research/item-store-integrity.md.
+Item is stored read-only at `<root>/<hash[:2]>/<hash><suffix>`, written durably,
+and rewritten only to repair it: a stored file whose content no longer matches
+its name is moved to `<root>/quarantine/` and written afresh from the source.
+See docs/research/item-store-integrity.md.
 """
 
 import hashlib
+import logging
 import os
 import pathlib
 import tempfile
+
+logger = logging.getLogger(__name__)
+
+QUARANTINE = "quarantine"
 
 # r--r--r--: an Item is never edited in place (mkstemp creates files as 0600).
 STORED_ITEM_MODE = 0o444
@@ -42,15 +49,49 @@ def _write_durably(target: pathlib.Path, data: bytes) -> None:
         os.close(folder_fd)
 
 
-def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
-    """Copy one Item into the store unless its content is already there.
+def _quarantine(stored: pathlib.Path, store_root: pathlib.Path) -> pathlib.Path:
+    """Move a bad stored file to `<store_root>/quarantine/` and return its new path.
 
-    The bytes stored are the bytes hashed, read once. Return their sha256.
+    Nothing already in quarantine is overwritten: a repeat gets a numbered name.
+    """
+    folder = store_root / QUARANTINE
+    folder.mkdir(exist_ok=True)
+    destination = folder / stored.name
+    attempt = 0
+    while destination.exists():
+        attempt += 1
+        destination = folder / f"{stored.name}.{attempt}"
+    stored.replace(destination)
+    return destination
+
+
+def _content_matches_name(stored: pathlib.Path) -> bool:
+    """Return whether the file's sha256 is its name without the suffix."""
+    return hashlib.sha256(stored.read_bytes()).hexdigest() == stored.name.split(".")[0]
+
+
+def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
+    """Copy one Item into the store unless an intact copy is already there.
+
+    The bytes stored are the bytes hashed, read once. A stored copy that is
+    already there is re-hashed; if it no longer matches its name it is
+    quarantined, a warning names where it went, and it is written afresh from
+    `path`. Return the sha256 of `path`'s content.
     """
     data = path.read_bytes()
     file_hash = hashlib.sha256(data).hexdigest()
     target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
-    if not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _write_durably(target, data)
+    if target.exists():
+        if _content_matches_name(target):
+            return file_hash
+        quarantined = _quarantine(target, store_root)
+        logger.warning(
+            "Stored Item %s did not match its hash; moved it to %s and rewrote it "
+            "from %s",
+            target,
+            quarantined,
+            path,
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _write_durably(target, data)
     return file_hash
