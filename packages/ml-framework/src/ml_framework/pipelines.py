@@ -6,11 +6,19 @@ shape (channels, height, width) under the "image" key: the input shape every
 Architecture fed by it must accept.
 """
 
+import copy
 import dataclasses
 import enum
-from collections.abc import Sequence
+import hashlib
+import json
+import pathlib
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 import albumentations as A
+import cv2
+import numpy as np
+import torch
 from albumentations.pytorch import ToTensorV2
 
 
@@ -60,3 +68,217 @@ def training_pipeline(
 def inference_pipeline(shape: ImageShape) -> A.Compose:
     """Return the non-augmenting pipeline for validation, testing and prediction."""
     return A.Compose([*_resize_stages(shape), *_to_tensor_stages(shape)])
+
+
+class StageKind(enum.StrEnum):
+    """What a Pipeline Stage does, which decides where it runs and what it may do.
+
+    SOURCE reads one Item from disk. PREPROCESSING is fixed and may change the
+    shape. AUGMENTATION is random, runs in training only and must keep the shape.
+    """
+
+    SOURCE = "source"
+    PREPROCESSING = "preprocessing"
+    AUGMENTATION = "augmentation"
+
+
+@dataclasses.dataclass(frozen=True)
+class PipelineStage:
+    """One independently versioned step of a Data Pipeline.
+
+    `run` takes an Item's path (for a SOURCE) or an image array (for any other
+    kind) and returns an image array. A SOURCE also gives `example`, a blank
+    decoded image the pipeline uses to compute its output shape without data.
+    An AUGMENTATION may give `run_always`, which applies it with certainty, so
+    the shape check at build time can't miss a stage that skipped by chance.
+    """
+
+    name: str
+    version: int
+    kind: StageKind
+    params: Mapping[str, object]
+    run: Callable[[Any], np.ndarray] = dataclasses.field(compare=False)
+    example: Callable[[], np.ndarray] | None = dataclasses.field(
+        default=None, compare=False
+    )
+    run_always: Callable[[np.ndarray], np.ndarray] | None = dataclasses.field(
+        default=None, compare=False
+    )
+
+
+def _decode_rgb(path: pathlib.Path) -> np.ndarray:
+    image = cv2.imread(str(path))
+    if image is None:
+        msg = f"Failed to load image at: {path}"
+        raise FileNotFoundError(msg)
+    return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
+def image_source() -> PipelineStage:
+    """Return the SOURCE that reads an image Item from its path as an RGB array."""
+    return PipelineStage(
+        name="image_source",
+        version=1,
+        kind=StageKind.SOURCE,
+        params={},
+        run=_decode_rgb,
+        example=lambda: np.zeros((32, 32, 3), dtype=np.uint8),
+    )
+
+
+def albumentations_stage(
+    transform: type[A.BasicTransform],
+    *,
+    kind: StageKind,
+    version: int,
+    name: str | None = None,
+    **params: object,
+) -> PipelineStage:
+    """Return a stage that runs one Albumentations transform built from `params`.
+
+    The same `params` build the transform and describe the stage, so what runs
+    and what is recorded cannot drift apart.
+    """
+    built = transform(**params)
+    always = copy.deepcopy(built)
+    always.p = 1.0
+    return PipelineStage(
+        name=name or transform.__name__,
+        version=version,
+        kind=kind,
+        params=params,
+        run=lambda image: built(image=image)["image"],
+        run_always=lambda image: always(image=image)["image"],
+    )
+
+
+def grayscale() -> PipelineStage:
+    """Return the PREPROCESSING stage that keeps one grey channel."""
+    return albumentations_stage(
+        A.ToGray,
+        kind=StageKind.PREPROCESSING,
+        version=1,
+        name="grayscale",
+        num_output_channels=1,
+        p=1.0,
+    )
+
+
+def resize(*, height: int, width: int) -> PipelineStage:
+    """Return the PREPROCESSING stage that resizes to `height` by `width`."""
+    return albumentations_stage(
+        A.Resize,
+        kind=StageKind.PREPROCESSING,
+        version=1,
+        name="resize",
+        height=height,
+        width=width,
+    )
+
+
+def normalize(*, mean: float = 0.5, std: float = 0.5) -> PipelineStage:
+    """Return the PREPROCESSING stage that scales pixels to (x / 255 - mean) / std."""
+    return albumentations_stage(
+        A.Normalize,
+        kind=StageKind.PREPROCESSING,
+        version=1,
+        name="normalize",
+        mean=mean,
+        std=std,
+    )
+
+
+def _with_channel_axis(image: np.ndarray) -> np.ndarray:
+    return image[:, :, np.newaxis] if image.ndim == 2 else image  # noqa: PLR2004
+
+
+def _shape_of(image: np.ndarray) -> ImageShape:
+    height, width, channels = _with_channel_axis(image).shape
+    return ImageShape(height=height, width=width, channels=channels)
+
+
+def _to_tensor(image: np.ndarray) -> torch.Tensor:
+    channels_first = _with_channel_axis(image).transpose(2, 0, 1)
+    return torch.from_numpy(np.ascontiguousarray(channels_first)).float()
+
+
+@dataclasses.dataclass(frozen=True)
+class BuiltPipeline:
+    """A Data Pipeline ready to run, with the shape of every tensor it outputs.
+
+    Both variants take an Item's path and return a float tensor of
+    (channels, height, width) matching `output_shape`.
+    """
+
+    output_shape: ImageShape
+    stages: tuple[PipelineStage, ...]
+
+    def training(self, path: pathlib.Path) -> torch.Tensor:
+        """Run every stage, Augmentations included: the variant that fits weights."""
+        return self._run(path, self.stages)
+
+    def evaluation(self, path: pathlib.Path) -> torch.Tensor:
+        """Run every stage but the Augmentations: for validation and prediction."""
+        fixed = [s for s in self.stages if s.kind != StageKind.AUGMENTATION]
+        return self._run(path, fixed)
+
+    @staticmethod
+    def _run(path: pathlib.Path, stages: Sequence[PipelineStage]) -> torch.Tensor:
+        image: Any = path
+        for stage in stages:
+            image = stage.run(image)
+        return _to_tensor(image)
+
+
+class DataPipeline:
+    """An ordered list of Pipeline Stages that turns an Item into a model input."""
+
+    def __init__(self, stages: Sequence[PipelineStage]) -> None:
+        """Keep the stages in order; the first must be the only SOURCE."""
+        self.stages = tuple(stages)
+
+    def description(self) -> dict[str, list[dict[str, object]]]:
+        """Return every stage's name, version, kind and params, in order, as JSON."""
+        return {
+            "stages": [
+                {
+                    "name": stage.name,
+                    "version": stage.version,
+                    "kind": str(stage.kind),
+                    "params": dict(stage.params),
+                }
+                for stage in self.stages
+            ]
+        }
+
+    @property
+    def hash(self) -> str:
+        """Return the SHA-256 of the description: equal only for equal declarations."""
+        canonical = json.dumps(
+            self.description(), sort_keys=True, separators=(",", ":")
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def build(self) -> BuiltPipeline:
+        """Run a blank Item through the stages to compute the output shape.
+
+        Raise ValueError if any AUGMENTATION changes the shape of its input.
+        """
+        source, *rest = self.stages
+        image = source.example()
+        for stage in rest:
+            if stage.kind == StageKind.AUGMENTATION:
+                _check_keeps_shape(stage, image)
+            else:
+                image = stage.run(image)
+        return BuiltPipeline(output_shape=_shape_of(image), stages=self.stages)
+
+
+def _check_keeps_shape(stage: PipelineStage, image: np.ndarray) -> None:
+    augmented = (stage.run_always or stage.run)(image)
+    if augmented.shape != image.shape:
+        msg = (
+            f"Augmentation stage {stage.name!r} changed the shape from "
+            f"{image.shape} to {augmented.shape}; an Augmentation must keep it"
+        )
+        raise ValueError(msg)

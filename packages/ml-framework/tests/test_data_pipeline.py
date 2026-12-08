@@ -1,0 +1,150 @@
+"""A Data Pipeline computes its own output shape from its Pipeline Stages."""
+
+import json
+import pathlib
+
+import albumentations as A
+import numpy as np
+import pytest
+
+from ml_framework.pipelines import (
+    Channels,
+    DataPipeline,
+    ImageShape,
+    StageKind,
+    albumentations_stage,
+    grayscale,
+    image_source,
+    normalize,
+    resize,
+)
+from ml_framework.testing import write_noise_images
+
+
+def test_the_output_shape_comes_from_the_preprocessing_stages() -> None:
+    """Grayscale then a 24x40 resize gives one channel of 24 rows and 40 columns."""
+    pipeline = DataPipeline(
+        [image_source(), grayscale(), resize(height=24, width=40), normalize()]
+    )
+
+    built = pipeline.build()
+
+    assert built.output_shape == ImageShape(
+        height=24, width=40, channels=Channels.GRAYSCALE
+    )
+
+
+def test_changing_the_resize_stage_alone_changes_the_output_shape() -> None:
+    """Without grayscale the three RGB channels stay; the size follows the resize."""
+    pipeline = DataPipeline([image_source(), resize(height=7, width=5), normalize()])
+
+    assert pipeline.build().output_shape == ImageShape(
+        height=7, width=5, channels=Channels.RGB
+    )
+
+
+def test_an_augmentation_that_changes_the_shape_is_rejected_at_build_time() -> None:
+    """Caught even with p=0, so chance never hides it; the error names the stage."""
+    crop = albumentations_stage(
+        A.CenterCrop,
+        kind=StageKind.AUGMENTATION,
+        version=1,
+        name="never_run_crop",
+        height=8,
+        width=8,
+        p=0.0,
+    )
+    pipeline = DataPipeline(
+        [image_source(), resize(height=24, width=40), crop, normalize()]
+    )
+
+    with pytest.raises(ValueError, match=r"never_run_crop.*\(24, 40, 3\)"):
+        pipeline.build()
+
+
+def test_training_runs_the_augmentations_and_evaluation_never_does(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A certain mirror shows up in training only; both give (C, H, W) tensors."""
+    [item] = write_noise_images(tmp_path, ["item.jpg"], size=(83, 61))
+    mirror = albumentations_stage(
+        A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=1.0
+    )
+    built = DataPipeline(
+        [image_source(), resize(height=24, width=40), mirror, normalize()]
+    ).build()
+
+    trained = built.training(item)
+    evaluated = built.evaluation(item)
+
+    assert tuple(evaluated.shape) == (3, 24, 40)
+    assert evaluated.dtype.is_floating_point
+    assert np.array_equal(trained.numpy(), evaluated.numpy()[:, :, ::-1])
+
+
+def _declared(*, height: int = 24, mirror_p: float = 0.5) -> DataPipeline:
+    mirror = albumentations_stage(
+        A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=mirror_p
+    )
+    return DataPipeline(
+        [image_source(), resize(height=height, width=40), mirror, normalize()]
+    )
+
+
+def test_the_description_lists_every_stage_in_order_as_json() -> None:
+    """Name, version, kind and params per stage, ready to log as a JSON artifact."""
+    description = json.loads(json.dumps(_declared().description()))
+
+    assert description == {
+        "stages": [
+            {"name": "image_source", "version": 1, "kind": "source", "params": {}},
+            {
+                "name": "resize",
+                "version": 1,
+                "kind": "preprocessing",
+                "params": {"height": 24, "width": 40},
+            },
+            {
+                "name": "HorizontalFlip",
+                "version": 1,
+                "kind": "augmentation",
+                "params": {"p": 0.5},
+            },
+            {
+                "name": "normalize",
+                "version": 1,
+                "kind": "preprocessing",
+                "params": {"mean": 0.5, "std": 0.5},
+            },
+        ]
+    }
+
+
+def test_the_same_declaration_always_has_the_same_hash() -> None:
+    """Two pipelines declared alike, built separately, share one hash."""
+    assert _declared().hash == _declared().hash
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        _declared(height=25),
+        _declared(mirror_p=0.4),
+        DataPipeline(
+            [
+                image_source(),
+                resize(height=24, width=40),
+                albumentations_stage(
+                    A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=2, p=0.5
+                ),
+                normalize(),
+            ]
+        ),
+    ],
+    ids=["preprocessing param", "augmentation param", "augmentation version"],
+)
+def test_changing_any_stage_version_or_param_changes_the_hash(
+    changed: DataPipeline,
+) -> None:
+    """Each changed declaration hashes differently from the original."""
+    assert changed.hash != _declared().hash
