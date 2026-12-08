@@ -88,3 +88,77 @@ def test_the_imbalance_tolerance_is_configurable() -> None:
     profile = profile_dataset(manifest, unit=Unit.ITEM, imbalance_tolerance=0.2)
 
     assert profile.imbalanced is False
+
+
+# Group `a-0` has Items in both the Training and Test sets, so this Split leaks.
+LEAKING = {
+    ("a", "a-0", "training"): 3,
+    ("a", "a-0", "test"): 1,
+    ("b", "b-0", "training"): 2,
+    ("b", "b-1", "validation"): 1,
+}
+
+
+@pytest.mark.parametrize(
+    ("unit", "expected"),
+    [
+        (
+            Unit.ITEM,
+            {
+                "training": {"a": 3, "b": 2},
+                "validation": {"a": 0, "b": 1},
+                "test": {"a": 1, "b": 0},
+            },
+        ),
+        (
+            Unit.GROUP,
+            {
+                "training": {"a": 1, "b": 1},
+                "validation": {"a": 0, "b": 1},
+                "test": {"a": 1, "b": 0},
+            },
+        ),
+    ],
+)
+def test_examples_per_label_per_set_are_counted_in_the_unit(
+    unit: Unit, expected: dict[str, dict[str, int]]
+) -> None:
+    """A label missing from a set counts zero; a leaking Group counts in each set."""
+    profile = profile_dataset(_manifest(LEAKING), unit=unit)
+
+    assert profile.examples_per_set == expected
+
+
+def test_class_balance_is_reported_for_each_set() -> None:
+    """Training holds three `a` Items and two `b`: 60% and 40%."""
+    profile = profile_dataset(_manifest(LEAKING), unit=Unit.ITEM)
+
+    assert profile.class_balance_per_set == {
+        "training": {"a": 0.6, "b": 0.4},
+        "validation": {"a": 0.0, "b": 1.0},
+        "test": {"a": 1.0, "b": 0.0},
+    }
+
+
+def test_a_group_in_more_than_one_set_raises_the_leakage_flag() -> None:
+    """`a-0` is in Training and Test."""
+    profile = profile_dataset(_manifest(LEAKING), unit=Unit.ITEM)
+
+    assert profile.leaking is True
+    assert profile.leaking_groups == ["a-0"]
+
+
+def test_a_grouped_split_clears_the_leakage_flag() -> None:
+    """Every Group stays within one set."""
+    manifest = _manifest(
+        {
+            ("a", "a-0", "training"): 3,
+            ("a", "a-1", "test"): 1,
+            ("b", "b-0", "training"): 2,
+        }
+    )
+
+    profile = profile_dataset(manifest, unit=Unit.ITEM)
+
+    assert profile.leaking is False
+    assert profile.leaking_groups == []
