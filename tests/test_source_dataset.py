@@ -14,7 +14,7 @@ import pathlib
 
 import pytest
 from ml_framework.manifest import manifest_hash
-from ml_framework.testing import snapshot_files, write_noise_images
+from ml_framework.testing import snapshot_files, stored_path, tamper, write_noise_images
 
 from page_flip_recognition import paths
 from page_flip_recognition.source_dataset import (
@@ -106,9 +106,8 @@ def test_reingest_repairs_a_corrupted_frame(store_root: pathlib.Path) -> None:
     first = ingest_source_dataset(FIXTURE, store_root)
     # Expected value from `sha256sum` over the fixture file.
     frame_hash = "b17d85ca321e9949c95e6a85e5a1bfb8c075ef41740794250207534f7619f454"
-    stored = store_root / frame_hash[:2] / f"{frame_hash}.jpg"
-    stored.chmod(0o600)
-    stored.write_bytes(b"not the Frame any more")
+    stored = stored_path(store_root, frame_hash, ".jpg")
+    tamper(stored, b"not the Frame any more")
 
     second = ingest_source_dataset(FIXTURE, store_root)
 

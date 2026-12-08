@@ -1,12 +1,18 @@
-"""Scrub an Item Store: re-hash every stored Item and compare it with its name."""
+"""Scrub an Item Store: re-hash every stored Item and compare it with its name.
+
+Through `verify_store` and through `python -m ml_framework.verify_store`, which
+CI or a pre-finalize step gates on.
+"""
 
 import pathlib
+import subprocess
+import sys
 
 import pytest
 
 from ml_framework.item_store import store_item
-from ml_framework.testing import snapshot_files
-from ml_framework.verify_store import StoreReport, verify_store
+from ml_framework.testing import snapshot_files, stored_path, tamper
+from ml_framework.verify_store import StoreReport, main, verify_store
 
 # Expected values from `printf '<content>' | sha256sum`.
 ITEM_ONE = "1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738"
@@ -28,7 +34,7 @@ def store_root(tmp_path: pathlib.Path) -> pathlib.Path:
 
 
 def test_a_clean_store_reports_nothing(store_root: pathlib.Path) -> None:
-    """Intact Items, no Records to check against: an empty report, and ok."""
+    """Intact Items, no hashes asked for: an empty report, and ok."""
     before = snapshot_files(store_root)
 
     report = verify_store(store_root)
@@ -38,16 +44,10 @@ def test_a_clean_store_reports_nothing(store_root: pathlib.Path) -> None:
     assert snapshot_files(store_root) == before
 
 
-def _tamper(stored: pathlib.Path, content: bytes) -> None:
-    """Overwrite a stored Item in place, as an accidental edit or bit rot would."""
-    stored.chmod(0o600)
-    stored.write_bytes(content)
-
-
 def test_a_corrupt_item_is_reported_and_quarantined(store_root: pathlib.Path) -> None:
     """An Item whose content no longer matches its name is moved to quarantine."""
-    stored = store_root / ITEM_ONE[:2] / f"{ITEM_ONE}.jpg"
-    _tamper(stored, b"item 0ne")
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    tamper(stored, b"item 0ne")
 
     report = verify_store(store_root)
 
@@ -61,7 +61,9 @@ def test_a_corrupt_item_is_reported_and_quarantined(store_root: pathlib.Path) ->
 
 def test_a_stray_temp_file_is_reported_and_deleted(store_root: pathlib.Path) -> None:
     """A `.partial` left by an interrupted write is removed; it is not corrupt."""
-    stray = store_root / ITEM_THREE[:2] / f".{ITEM_THREE}.jpg.k3j9x2.partial"
+    stray = stored_path(store_root, ITEM_THREE, ".jpg").with_name(
+        f".{ITEM_THREE}.jpg.k3j9x2.partial"
+    )
     stray.parent.mkdir(exist_ok=True)
     stray.write_bytes(b"item th")
 
@@ -85,7 +87,7 @@ def test_hashes_asked_for_are_checked_for_missing_and_orphan_items(
     report = verify_store(store_root, [ITEM_ONE, ITEM_THREE])
 
     assert report.missing == (ITEM_THREE,)
-    assert report.orphans == (store_root / ITEM_TWO[:2] / f"{ITEM_TWO}.jpg",)
+    assert report.orphans == (stored_path(store_root, ITEM_TWO, ".jpg"),)
     assert not report.ok
     assert snapshot_files(store_root) == before
 
@@ -94,9 +96,11 @@ def test_a_store_with_one_of_each_problem_reports_each_once(
     store_root: pathlib.Path,
 ) -> None:
     """One corrupt Item, one stray temp, one missing hash, one orphan."""
-    corrupt = store_root / ITEM_ONE[:2] / f"{ITEM_ONE}.jpg"
-    _tamper(corrupt, b"item 0ne")
-    stray = store_root / ITEM_TWO[:2] / f".{ITEM_TWO}.jpg.0a1b2c.partial"
+    corrupt = stored_path(store_root, ITEM_ONE, ".jpg")
+    tamper(corrupt, b"item 0ne")
+    stray = stored_path(store_root, ITEM_TWO, ".jpg").with_name(
+        f".{ITEM_TWO}.jpg.0a1b2c.partial"
+    )
     stray.write_bytes(b"item t")
 
     report = verify_store(store_root, [ITEM_THREE])
@@ -105,7 +109,7 @@ def test_a_store_with_one_of_each_problem_reports_each_once(
         corrupt=(corrupt,),
         stray_temps=(stray,),
         missing=(ITEM_THREE,),
-        orphans=(store_root / ITEM_TWO[:2] / f"{ITEM_TWO}.jpg",),
+        orphans=(stored_path(store_root, ITEM_TWO, ".jpg"),),
     )
 
 
@@ -113,7 +117,7 @@ def test_a_corrupt_item_that_is_asked_for_is_also_missing(
     store_root: pathlib.Path,
 ) -> None:
     """Once quarantined, a corrupt Item no longer answers for its hash."""
-    _tamper(store_root / ITEM_ONE[:2] / f"{ITEM_ONE}.jpg", b"item 0ne")
+    tamper(stored_path(store_root, ITEM_ONE, ".jpg"), b"item 0ne")
 
     report = verify_store(store_root, [ITEM_ONE, ITEM_TWO])
 
@@ -125,3 +129,77 @@ def test_a_store_root_that_does_not_exist_raises(tmp_path: pathlib.Path) -> None
     """A mistyped root is an error, not an empty, clean store."""
     with pytest.raises(FileNotFoundError, match="no-such-store"):
         verify_store(tmp_path / "no-such-store")
+
+
+# The command line
+
+
+def test_a_clean_store_exits_zero(store_root: pathlib.Path) -> None:
+    """Nothing wrong: exit status 0."""
+    assert main([str(store_root)]) == 0
+
+
+def test_a_corrupt_item_exits_non_zero_and_is_named(
+    store_root: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A corrupt Item fails the check, and the output says which file it was."""
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    tamper(stored, b"item 0ne")
+
+    assert main([str(store_root)]) != 0
+    assert str(stored) in capsys.readouterr().out
+
+
+def _write_manifest(path: pathlib.Path, file_hashes: list[str]) -> pathlib.Path:
+    """Write a CSV with a `file_hash` column and one other column, by hand."""
+    lines = ["original_path,file_hash"]
+    lines += [
+        f"item_{index}.jpg,{file_hash}" for index, file_hash in enumerate(file_hashes)
+    ]
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def test_a_missing_item_exits_non_zero_and_is_named(
+    store_root: pathlib.Path,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A Manifest hash with no stored Item fails the check."""
+    manifest = _write_manifest(
+        tmp_path / "manifest.csv", [ITEM_ONE, ITEM_TWO, ITEM_THREE]
+    )
+
+    assert main([str(store_root), "--manifest", str(manifest)]) != 0
+    assert ITEM_THREE in capsys.readouterr().out
+
+
+def test_orphans_are_reported_but_pass(
+    store_root: pathlib.Path,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An orphan may belong to another Dataset Variant: reported, not a failure."""
+    manifest = _write_manifest(tmp_path / "manifest.csv", [ITEM_ONE])
+
+    assert main([str(store_root), "--manifest", str(manifest)]) == 0
+    assert ITEM_TWO in capsys.readouterr().out
+
+
+def _run_module(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run `python -m ml_framework.verify_store` with the test's own interpreter."""
+    command = [sys.executable, "-m", "ml_framework.verify_store", *args]
+    # Our own module and test-made paths, no shell: nothing untrusted is run.
+    return subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603
+
+
+def test_runs_as_a_module(store_root: pathlib.Path) -> None:
+    """`python -m ml_framework.verify_store` runs `main` and exits with its status."""
+    stored_path(store_root, ITEM_ONE, ".jpg").unlink()
+    manifest = _write_manifest(store_root.parent / "manifest.csv", [ITEM_ONE])
+
+    clean = _run_module(str(store_root))
+    failing = _run_module(str(store_root), "--manifest", str(manifest))
+
+    assert (clean.returncode, failing.returncode) == (0, 1)
+    assert f"missing: {ITEM_ONE}" in failing.stdout

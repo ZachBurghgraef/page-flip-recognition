@@ -5,7 +5,13 @@ import pathlib
 
 from PIL import Image
 
-from ml_framework.testing import paths_per_folder, snapshot_files, write_noise_images
+from ml_framework.testing import (
+    paths_per_folder,
+    snapshot_files,
+    stored_path,
+    tamper,
+    write_noise_images,
+)
 
 
 def test_paths_per_folder_puts_the_requested_number_in_each_folder() -> None:
@@ -67,3 +73,26 @@ def test_a_snapshot_maps_each_file_to_its_content_and_modification_time(
 def test_a_snapshot_of_a_missing_folder_is_empty(tmp_path: pathlib.Path) -> None:
     """A store that was never written to has nothing in it."""
     assert snapshot_files(tmp_path / "never-made") == {}
+
+
+def test_stored_path_follows_the_item_store_layout() -> None:
+    """`<root>/<first two hex digits>/<hash><suffix>`, as ADR 0001 lays it out."""
+    file_hash = "1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738"
+
+    path = stored_path(pathlib.Path("store"), file_hash, ".jpg")
+
+    assert path == pathlib.Path(
+        "store/1d/1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738.jpg"
+    )
+
+
+def test_tamper_overwrites_a_read_only_file_in_place(tmp_path: pathlib.Path) -> None:
+    """A read-only file gets new content at the same path, as an accidental edit."""
+    path = tmp_path / "item.jpg"
+    path.write_bytes(b"original")
+    path.chmod(0o444)
+
+    tamper(path, b"edited")
+
+    assert snapshot_files(tmp_path).keys() == {pathlib.Path("item.jpg")}
+    assert path.read_bytes() == b"edited"
