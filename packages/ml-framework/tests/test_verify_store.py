@@ -45,17 +45,23 @@ def test_a_clean_store_reports_nothing(store_root: pathlib.Path) -> None:
 
 
 def test_a_corrupt_item_is_reported_and_quarantined(store_root: pathlib.Path) -> None:
-    """An Item whose content no longer matches its name is moved to quarantine."""
+    """An Item whose content no longer matches its name is moved to quarantine.
+
+    The report pairs where it was found with where it went.
+    """
     stored = stored_path(store_root, ITEM_ONE, ".jpg")
     tamper(stored, b"item 0ne")
 
     report = verify_store(store_root)
 
-    assert report.corrupt == (stored,)
+    quarantined = store_root / "quarantine" / f"{ITEM_ONE}.jpg"
+    assert report.corrupt == ((stored, quarantined),)
     assert not report.ok
     assert not stored.exists()
-    quarantined = snapshot_files(store_root / "quarantine")
-    assert [content for content, _ in quarantined.values()] == [b"item 0ne"]
+    assert snapshot_files(store_root / "quarantine").keys() == {
+        pathlib.Path(f"{ITEM_ONE}.jpg")
+    }
+    assert quarantined.read_bytes() == b"item 0ne"
     assert verify_store(store_root).corrupt == ()
 
 
@@ -106,7 +112,7 @@ def test_a_store_with_one_of_each_problem_reports_each_once(
     report = verify_store(store_root, [ITEM_THREE])
 
     assert report == StoreReport(
-        corrupt=(corrupt,),
+        corrupt=((corrupt, store_root / "quarantine" / f"{ITEM_ONE}.jpg"),),
         stray_temps=(stray,),
         missing=(ITEM_THREE,),
         orphans=(stored_path(store_root, ITEM_TWO, ".jpg"),),
@@ -142,12 +148,13 @@ def test_a_clean_store_exits_zero(store_root: pathlib.Path) -> None:
 def test_a_corrupt_item_exits_non_zero_and_is_named(
     store_root: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A corrupt Item fails the check, and the output says which file it was."""
+    """A corrupt Item fails the check; the output names it and where it went."""
     stored = stored_path(store_root, ITEM_ONE, ".jpg")
     tamper(stored, b"item 0ne")
 
     assert main([str(store_root)]) != 0
-    assert str(stored) in capsys.readouterr().out
+    quarantined = store_root / "quarantine" / f"{ITEM_ONE}.jpg"
+    assert f"corrupt: {stored} -> {quarantined}" in capsys.readouterr().out
 
 
 def _write_manifest(path: pathlib.Path, file_hashes: list[str]) -> pathlib.Path:

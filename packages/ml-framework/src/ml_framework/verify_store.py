@@ -30,13 +30,13 @@ from ml_framework.item_store import (
 class StoreReport:
     """What `verify_store` found, each field sorted.
 
-    `corrupt`: stored files whose content didn't match their name, now
-    quarantined (as found, under the store root). `stray_temps`: leftover
+    `corrupt`: (where found, where quarantined) for each stored file whose
+    content didn't match its name. `stray_temps`: leftover
     `.partial` files, now deleted. `missing`: hashes asked for with no intact
     stored Item. `orphans`: stored Items no hash asked for; reported only.
     """
 
-    corrupt: tuple[pathlib.Path, ...]
+    corrupt: tuple[tuple[pathlib.Path, pathlib.Path], ...]
     stray_temps: tuple[pathlib.Path, ...]
     missing: tuple[str, ...]
     orphans: tuple[pathlib.Path, ...]
@@ -75,8 +75,7 @@ def verify_store(
         elif content_matches_name(stored):
             intact[name_hash(stored)] = stored
         else:
-            quarantine(stored, store_root)
-            corrupt.append(stored)
+            corrupt.append((stored, quarantine(stored, store_root)))
     missing = orphans = ()
     if file_hashes is not None:
         wanted = set(file_hashes)
@@ -107,7 +106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     file_hashes = None if args.manifest is None else _read_file_hashes(args.manifest)
     report = verify_store(args.store_root, file_hashes)
 
-    lines = [f"corrupt (quarantined): {path}" for path in report.corrupt]
+    lines = [f"corrupt: {found} -> {moved}" for found, moved in report.corrupt]
     lines += [f"stray temp (deleted): {path}" for path in report.stray_temps]
     lines += [f"missing: {file_hash}" for file_hash in report.missing]
     lines += [f"orphan (kept): {path}" for path in report.orphans]
