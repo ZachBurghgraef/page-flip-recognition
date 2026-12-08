@@ -7,15 +7,18 @@ its name is moved to `<root>/quarantine/` and written afresh from the source.
 See docs/research/item-store-integrity.md.
 """
 
+import dataclasses
 import hashlib
 import logging
 import os
 import pathlib
 import tempfile
+from collections.abc import Iterable
 
 logger = logging.getLogger(__name__)
 
 QUARANTINE = "quarantine"
+PARTIAL_SUFFIX = ".partial"
 
 # r--r--r--: an Item is never edited in place (mkstemp creates files as 0600).
 STORED_ITEM_MODE = 0o444
@@ -29,7 +32,7 @@ def _write_durably(target: pathlib.Path, data: bytes) -> None:
     crash. See docs/research/item-store-integrity.md, section 6.2.
     """
     fd, partial_name = tempfile.mkstemp(
-        dir=target.parent, prefix=f".{target.name}.", suffix=".partial"
+        dir=target.parent, prefix=f".{target.name}.", suffix=PARTIAL_SUFFIX
     )
     partial = pathlib.Path(partial_name)
     try:
@@ -65,9 +68,14 @@ def _quarantine(stored: pathlib.Path, store_root: pathlib.Path) -> pathlib.Path:
     return destination
 
 
+def _name_hash(stored: pathlib.Path) -> str:
+    """Return the hash a stored file is named by: its name without the suffix."""
+    return stored.name.split(".")[0]
+
+
 def _content_matches_name(stored: pathlib.Path) -> bool:
     """Return whether the file's sha256 is its name without the suffix."""
-    return hashlib.sha256(stored.read_bytes()).hexdigest() == stored.name.split(".")[0]
+    return hashlib.sha256(stored.read_bytes()).hexdigest() == _name_hash(stored)
 
 
 def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
@@ -95,3 +103,67 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     _write_durably(target, data)
     return file_hash
+
+
+@dataclasses.dataclass(frozen=True)
+class StoreReport:
+    """What `verify_store` found, each field sorted.
+
+    `corrupt`: stored files whose content didn't match their name, now
+    quarantined (as found, under the store root). `stray_temps`: leftover
+    `.partial` files, now deleted. `missing`: hashes asked for with no intact
+    stored Item. `orphans`: stored Items no hash asked for; reported only.
+    """
+
+    corrupt: tuple[pathlib.Path, ...]
+    stray_temps: tuple[pathlib.Path, ...]
+    missing: tuple[str, ...]
+    orphans: tuple[pathlib.Path, ...]
+
+    @property
+    def ok(self) -> bool:
+        """Whether every stored Item is intact and none asked for is missing."""
+        return not self.corrupt and not self.missing
+
+
+def verify_store(
+    store_root: pathlib.Path, file_hashes: Iterable[str] | None = None
+) -> StoreReport:
+    """Re-hash every stored Item and report what is wrong with the store.
+
+    Corrupt Items are moved to `<store_root>/quarantine/`, which is not checked.
+    Leftover `.partial` temp files are deleted, so don't run this while an
+    ingest is writing to the same store. Given `file_hashes` (for example the
+    `file_hash` column of one or more Manifests), also report the hashes with no
+    intact stored Item, and the stored Items none of them names.
+
+    Raise `FileNotFoundError` if `store_root` is not a folder.
+    """
+    if not store_root.is_dir():
+        msg = f"No Item Store at {store_root}"
+        raise FileNotFoundError(msg)
+    corrupt = []
+    stray_temps = []
+    intact = {}
+    for stored in sorted(store_root.glob("*/*")):
+        if stored.parent.name == QUARANTINE:
+            continue
+        if stored.name.endswith(PARTIAL_SUFFIX):
+            stored.unlink()
+            stray_temps.append(stored)
+        elif _content_matches_name(stored):
+            intact[_name_hash(stored)] = stored
+        else:
+            _quarantine(stored, store_root)
+            corrupt.append(stored)
+    missing = orphans = ()
+    if file_hashes is not None:
+        wanted = set(file_hashes)
+        missing = tuple(sorted(wanted - intact.keys()))
+        orphans = tuple(sorted(intact[h] for h in intact.keys() - wanted))
+    return StoreReport(
+        corrupt=tuple(corrupt),
+        stray_temps=tuple(stray_temps),
+        missing=missing,
+        orphans=orphans,
+    )
