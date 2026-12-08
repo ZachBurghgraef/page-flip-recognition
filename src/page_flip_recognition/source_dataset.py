@@ -4,15 +4,12 @@ See ADR 0001: every Dataset Variant is a manifest over Frame files stored once.
 """
 
 import hashlib
-import os
 import pathlib
 import re
-import tempfile
 
 import pandas as pd
+from ml_framework.item_store import store_item
 
-# rw-r--r--, as shutil.copyfile gave before (mkstemp creates files as 0600).
-STORED_FRAME_MODE = 0o644
 # <prefix>_<frame index>: the prefix names the Recording within its label folder.
 FRAME_STEM = re.compile(r"(?P<prefix>[^_]+)_(?P<frame_index>\d+)")
 LABEL_BY_FOLDER = {"flip": "Flip", "notflip": "Not-flip"}
@@ -46,48 +43,6 @@ def default_store_root() -> pathlib.Path:
     raise FileNotFoundError(msg)
 
 
-def _write_durably(target: pathlib.Path, data: bytes) -> None:
-    """Write `data` to `target` so that `target` is never seen half-written.
-
-    The bytes go to a uniquely named temp file in the same folder, are fsynced,
-    then renamed over `target`; the folder is fsynced so the rename survives a
-    crash. See docs/research/frame-store-integrity.md, section 6.2.
-    """
-    fd, partial_name = tempfile.mkstemp(
-        dir=target.parent, prefix=f".{target.name}.", suffix=".partial"
-    )
-    partial = pathlib.Path(partial_name)
-    try:
-        with os.fdopen(fd, "wb") as partial_file:
-            partial_file.write(data)
-            partial_file.flush()
-            os.fsync(partial_file.fileno())
-        partial.chmod(STORED_FRAME_MODE)
-        partial.replace(target)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
-    folder_fd = os.open(target.parent, os.O_RDONLY)
-    try:
-        os.fsync(folder_fd)
-    finally:
-        os.close(folder_fd)
-
-
-def _store_frame(path: pathlib.Path, store_root: pathlib.Path) -> str:
-    """Copy one Frame into the store unless its content is already there.
-
-    The bytes stored are the bytes hashed, read once. Return their sha256.
-    """
-    data = path.read_bytes()
-    file_hash = hashlib.sha256(data).hexdigest()
-    target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
-    if not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _write_durably(target, data)
-    return file_hash
-
-
 def ingest_source_dataset(
     source_root: pathlib.Path,
     store_root: pathlib.Path | None = None,
@@ -104,7 +59,7 @@ def ingest_source_dataset(
         raise NoFramesFoundError(msg)
     described = [_describe_frame(path, source_root) for path in frame_paths]
     records = [
-        {"file_hash": _store_frame(path, store_root), **description}
+        {"file_hash": store_item(path, store_root), **description}
         for path, description in zip(frame_paths, described, strict=True)
     ]
     return pd.DataFrame(records, columns=MANIFEST_COLUMNS)
