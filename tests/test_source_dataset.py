@@ -98,6 +98,29 @@ def test_ingesting_twice_changes_nothing(store_root: pathlib.Path) -> None:
     assert second.equals(first)
 
 
+def test_reingest_repairs_a_corrupted_frame(store_root: pathlib.Path) -> None:
+    """A stored Frame edited in place is repaired by the next ingest.
+
+    The Manifest is unchanged and the bad copy is kept in quarantine.
+    """
+    first = ingest_source_dataset(FIXTURE, store_root)
+    # Expected value from `sha256sum` over the fixture file.
+    frame_hash = "b17d85ca321e9949c95e6a85e5a1bfb8c075ef41740794250207534f7619f454"
+    stored = store_root / frame_hash[:2] / f"{frame_hash}.jpg"
+    stored.chmod(0o600)
+    stored.write_bytes(b"not the Frame any more")
+
+    second = ingest_source_dataset(FIXTURE, store_root)
+
+    assert second.equals(first)
+    source_frame = FIXTURE / "training" / "flip" / "0001_000000001.jpg"
+    assert stored.read_bytes() == source_frame.read_bytes()
+    quarantined = snapshot_files(store_root / "quarantine")
+    assert [content for content, _ in quarantined.values()] == [
+        b"not the Frame any more"
+    ]
+
+
 def test_source_folder_is_never_modified(store_root: pathlib.Path) -> None:
     """The Source Dataset is read, never written."""
     before = snapshot_files(FIXTURE)
