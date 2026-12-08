@@ -6,7 +6,7 @@ from typing import Any
 import lightning as L
 import optuna
 
-from page_flip_recognition.training_loops.objective import build_objective
+from ml_framework.training.objective import build_objective
 
 logger = logging.getLogger(__name__)
 
@@ -16,10 +16,14 @@ def run_optimization(
     data_module: type[L.LightningDataModule],
     model: type[L.LightningModule],
 ) -> None:
-    """Run `config["n_trials"]` Trials, minimising val_loss, and log the best one."""
+    """Run `config["n_trials"]` Trials, minimising val_loss, and log the best one.
+
+    The Study is stored at `config["optuna_storage"]`, an Optuna storage URL the
+    Project chooses.
+    """
     study = optuna.create_study(
         study_name=config["study_name"],
-        storage="sqlite:///outputs/optuna.db",
+        storage=config["optuna_storage"],
         direction="minimize",
         load_if_exists=True,
     )

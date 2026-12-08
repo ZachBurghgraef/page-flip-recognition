@@ -15,7 +15,9 @@ def train_model(
 ) -> tuple[float, str, str | None]:
     """Train with early stopping on val_loss, logging to MLflow.
 
-    Return the best val_loss, the path of its checkpoint, and the MLflow run id.
+    Checkpoints go under `config["checkpoint_dir"]`, a folder the Project
+    chooses. Return the best val_loss, the path of its checkpoint, and the MLflow
+    run id.
     """
     logger = MLFlowLogger(
         experiment_name=config["experiment_name"],
@@ -45,7 +47,7 @@ def train_model(
         ],
         deterministic=False,
         log_every_n_steps=10,
-        default_root_dir="outputs/checkpoints",
+        default_root_dir=config["checkpoint_dir"],
     )
 
     data_module = data_module(**config)

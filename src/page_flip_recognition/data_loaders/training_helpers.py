@@ -1,13 +1,11 @@
 """The LightningDataModule that feeds Frames to training and validation."""
 
 import lightning as L
+from ml_framework.datasets import LazyImageDataset
 from ml_framework.pipelines import GRAYSCALE, inference_pipeline, training_pipeline
 from torch.utils.data import DataLoader
 
-from page_flip_recognition.data_loaders.get_data_helpers import (
-    LazyImageDataset,
-    get_raw_data,
-)
+from page_flip_recognition.data_loaders.get_data_helpers import get_raw_data
 
 # Page-flip's choice: 512x512 grayscale Frames.
 IMAGE_SHAPE = {"height": 512, "width": 512, "channels": GRAYSCALE}

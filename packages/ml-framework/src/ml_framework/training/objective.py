@@ -6,7 +6,7 @@ from typing import Any
 import lightning as L
 import optuna
 
-from page_flip_recognition.training_loops.train import train_model
+from ml_framework.training.train import train_model
 
 
 def build_objective(
