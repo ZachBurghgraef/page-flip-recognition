@@ -4,8 +4,9 @@ import pathlib
 
 import pytest
 
-from ml_framework.item_store import StoreReport, store_item, verify_store
+from ml_framework.item_store import store_item
 from ml_framework.testing import snapshot_files
+from ml_framework.verify_store import StoreReport, verify_store
 
 # Expected values from `printf '<content>' | sha256sum`.
 ITEM_ONE = "1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738"

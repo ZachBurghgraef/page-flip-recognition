@@ -1,20 +1,93 @@
-"""Check an Item Store from the command line, for CI or a pre-finalize step.
+"""Scrub an Item Store, from Python or the command line (CI, a pre-finalize step).
+
+`verify_store` re-hashes every stored Item and compares it with its name.
 
 Usage: python -m ml_framework.verify_store STORE_ROOT [--manifest CSV]
 
 `--manifest` names a CSV with a `file_hash` column, such as a saved Manifest.
 Exits 0 when every stored Item is intact and every hash in the CSV has one, 1
-otherwise; orphans are printed but don't fail the check. See `verify_store` in
-`ml_framework.item_store` for what is checked and what is changed.
+otherwise; orphans are printed but don't fail the check. See `verify_store` for
+what is checked and what is changed.
 """
 
 import argparse
 import csv
+import dataclasses
 import pathlib
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
-from ml_framework.item_store import verify_store
+from ml_framework.item_store import (
+    PARTIAL_SUFFIX,
+    QUARANTINE,
+    content_matches_name,
+    name_hash,
+    quarantine,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class StoreReport:
+    """What `verify_store` found, each field sorted.
+
+    `corrupt`: stored files whose content didn't match their name, now
+    quarantined (as found, under the store root). `stray_temps`: leftover
+    `.partial` files, now deleted. `missing`: hashes asked for with no intact
+    stored Item. `orphans`: stored Items no hash asked for; reported only.
+    """
+
+    corrupt: tuple[pathlib.Path, ...]
+    stray_temps: tuple[pathlib.Path, ...]
+    missing: tuple[str, ...]
+    orphans: tuple[pathlib.Path, ...]
+
+    @property
+    def ok(self) -> bool:
+        """Whether every stored Item is intact and none asked for is missing."""
+        return not self.corrupt and not self.missing
+
+
+def verify_store(
+    store_root: pathlib.Path, file_hashes: Iterable[str] | None = None
+) -> StoreReport:
+    """Re-hash every stored Item and report what is wrong with the store.
+
+    Corrupt Items are moved to `<store_root>/quarantine/`, which is not checked.
+    Leftover `.partial` temp files are deleted, so don't run this while an
+    ingest is writing to the same store. Given `file_hashes` (for example the
+    `file_hash` column of one or more Manifests), also report the hashes with no
+    intact stored Item, and the stored Items none of them names.
+
+    Raise `FileNotFoundError` if `store_root` is not a folder.
+    """
+    if not store_root.is_dir():
+        msg = f"No Item Store at {store_root}"
+        raise FileNotFoundError(msg)
+    corrupt = []
+    stray_temps = []
+    intact = {}
+    for stored in sorted(store_root.glob("*/*")):
+        if stored.parent.name == QUARANTINE:
+            continue
+        if stored.name.endswith(PARTIAL_SUFFIX):
+            stored.unlink()
+            stray_temps.append(stored)
+        elif content_matches_name(stored):
+            intact[name_hash(stored)] = stored
+        else:
+            quarantine(stored, store_root)
+            corrupt.append(stored)
+    missing = orphans = ()
+    if file_hashes is not None:
+        wanted = set(file_hashes)
+        missing = tuple(sorted(wanted - intact.keys()))
+        orphans = tuple(sorted(intact[h] for h in intact.keys() - wanted))
+    return StoreReport(
+        corrupt=tuple(corrupt),
+        stray_temps=tuple(stray_temps),
+        missing=missing,
+        orphans=orphans,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
