@@ -39,7 +39,9 @@ def test_a_clean_store_reports_nothing(store_root: pathlib.Path) -> None:
 
     report = verify_store(store_root)
 
-    assert report == StoreReport(corrupt=(), stray_temps=(), missing=(), orphans=())
+    assert report == StoreReport(
+        corrupt=(), stray_temps=(), missing=(), orphans=(), unknown=()
+    )
     assert report.ok
     assert snapshot_files(store_root) == before
 
@@ -116,6 +118,7 @@ def test_a_store_with_one_of_each_problem_reports_each_once(
         stray_temps=(stray,),
         missing=(ITEM_THREE,),
         orphans=(stored_path(store_root, ITEM_TWO, ".jpg"),),
+        unknown=(),
     )
 
 
@@ -135,6 +138,27 @@ def test_a_store_root_that_does_not_exist_raises(tmp_path: pathlib.Path) -> None
     """A mistyped root is an error, not an empty, clean store."""
     with pytest.raises(FileNotFoundError, match="no-such-store"):
         verify_store(tmp_path / "no-such-store")
+
+
+def test_files_that_are_not_items_are_reported_as_unknown_and_kept(
+    store_root: pathlib.Path,
+) -> None:
+    """A file not named like an Item, in a shard or at the root, is left alone.
+
+    It isn't an Item, so it can't be corrupt; it is reported, and doesn't fail.
+    """
+    in_shard = stored_path(store_root, ITEM_ONE, ".jpg").with_name(".DS_Store")
+    in_shard.write_bytes(b"finder metadata")
+    at_root = store_root / "notes.txt"
+    at_root.write_bytes(b"a note")
+    before = snapshot_files(store_root)
+
+    report = verify_store(store_root)
+
+    assert report.unknown == (in_shard, at_root)
+    assert report.corrupt == ()
+    assert report.ok
+    assert snapshot_files(store_root) == before
 
 
 # The command line
@@ -210,3 +234,13 @@ def test_runs_as_a_module(store_root: pathlib.Path) -> None:
 
     assert (clean.returncode, failing.returncode) == (0, 1)
     assert f"missing: {ITEM_ONE}" in failing.stdout
+
+
+def test_unknown_files_are_printed_but_pass(
+    store_root: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A stray file in the store is named in the output, and the check passes."""
+    (store_root / "notes.txt").write_bytes(b"a note")
+
+    assert main([str(store_root)]) == 0
+    assert f"unknown (kept): {store_root / 'notes.txt'}" in capsys.readouterr().out

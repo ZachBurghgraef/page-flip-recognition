@@ -20,6 +20,7 @@ from collections.abc import Iterable, Sequence
 from ml_framework.item_store import (
     PARTIAL_SUFFIX,
     QUARANTINE,
+    SHARD_NAME,
     content_matches_name,
     name_hash,
     quarantine,
@@ -34,12 +35,15 @@ class StoreReport:
     content didn't match its name. `stray_temps`: leftover
     `.partial` files, now deleted. `missing`: hashes asked for with no intact
     stored Item. `orphans`: stored Items no hash asked for; reported only.
+    `unknown`: anything else in the store, such as a file not named like an
+    Item or a file directly under the root; reported only.
     """
 
     corrupt: tuple[tuple[pathlib.Path, pathlib.Path], ...]
     stray_temps: tuple[pathlib.Path, ...]
     missing: tuple[str, ...]
     orphans: tuple[pathlib.Path, ...]
+    unknown: tuple[pathlib.Path, ...]
 
     @property
     def ok(self) -> bool:
@@ -65,17 +69,24 @@ def verify_store(
         raise FileNotFoundError(msg)
     corrupt = []
     stray_temps = []
+    unknown = []
     intact = {}
-    for stored in sorted(store_root.glob("*/*")):
-        if stored.parent.name == QUARANTINE:
+    for entry in sorted(store_root.iterdir()):
+        if entry.name == QUARANTINE:
             continue
-        if stored.name.endswith(PARTIAL_SUFFIX):
-            stored.unlink()
-            stray_temps.append(stored)
-        elif content_matches_name(stored):
-            intact[name_hash(stored)] = stored
-        else:
-            corrupt.append((stored, quarantine(stored, store_root)))
+        if not entry.is_dir() or SHARD_NAME.fullmatch(entry.name) is None:
+            unknown.append(entry)
+            continue
+        for stored in sorted(entry.iterdir()):
+            if stored.name.endswith(PARTIAL_SUFFIX):
+                stored.unlink()
+                stray_temps.append(stored)
+            elif name_hash(stored) is None:
+                unknown.append(stored)
+            elif content_matches_name(stored):
+                intact[name_hash(stored)] = stored
+            else:
+                corrupt.append((stored, quarantine(stored, store_root)))
     missing = orphans = ()
     if file_hashes is not None:
         wanted = set(file_hashes)
@@ -86,6 +97,7 @@ def verify_store(
         stray_temps=tuple(stray_temps),
         missing=missing,
         orphans=orphans,
+        unknown=tuple(sorted(unknown)),
     )
 
 
@@ -110,6 +122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     lines += [f"stray temp (deleted): {path}" for path in report.stray_temps]
     lines += [f"missing: {file_hash}" for file_hash in report.missing]
     lines += [f"orphan (kept): {path}" for path in report.orphans]
+    lines += [f"unknown (kept): {path}" for path in report.unknown]
     sys.stdout.writelines(f"{line}\n" for line in lines)
     return 0 if report.ok else 1
 

@@ -11,12 +11,16 @@ import hashlib
 import logging
 import os
 import pathlib
+import re
 import tempfile
 
 logger = logging.getLogger(__name__)
 
 QUARANTINE = "quarantine"
 PARTIAL_SUFFIX = ".partial"
+# A stored Item's file name: its sha256 in hex, then the source's suffix, if any.
+ITEM_NAME = re.compile(r"(?P<hash>[0-9a-f]{64})(\.[^.]+)?")
+SHARD_NAME = re.compile(r"[0-9a-f]{2}")
 
 # r--r--r--: an Item is never edited in place (mkstemp creates files as 0600).
 STORED_ITEM_MODE = 0o444
@@ -66,9 +70,13 @@ def quarantine(stored: pathlib.Path, store_root: pathlib.Path) -> pathlib.Path:
     return destination
 
 
-def name_hash(stored: pathlib.Path) -> str:
-    """Return the hash a stored file is named by: its name without the suffix."""
-    return stored.name.split(".")[0]
+def name_hash(stored: pathlib.Path) -> str | None:
+    """Return the hash an Item's file name declares, or None if not named like one.
+
+    An Item is named `<64 hex digits><suffix>`, the suffix at most one `.xyz`.
+    """
+    named = ITEM_NAME.fullmatch(stored.name)
+    return None if named is None else named["hash"]
 
 
 def content_matches_name(stored: pathlib.Path) -> bool:
