@@ -10,8 +10,8 @@ import os
 import pathlib
 import tempfile
 
-# rw-r--r--, as a plain copy would give (mkstemp creates files as 0600).
-STORED_ITEM_MODE = 0o644
+# r--r--r--: an Item is never edited in place (mkstemp creates files as 0600).
+STORED_ITEM_MODE = 0o444
 
 
 def _write_durably(target: pathlib.Path, data: bytes) -> None:

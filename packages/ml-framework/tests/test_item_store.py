@@ -1,6 +1,7 @@
 """Keep each Item once in an Item Store, under the sha256 of its content."""
 
 import pathlib
+import stat
 
 import pytest
 
@@ -10,6 +11,8 @@ from ml_framework.testing import snapshot_files
 # Expected values from `printf '<content>' | sha256sum`.
 ITEM_ONE = "1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738"
 ITEM_TWO = "ca53c5144733169a3c67385033b74a01eb190cf78056a5390a3f11aaa750cdf2"
+# r--r--r--
+READ_ONLY_FOR_ALL = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
 
 
 @pytest.fixture
@@ -60,6 +63,16 @@ def test_storing_again_adds_and_rewrites_nothing(
     store_item(source / "c.jpg", store_root)
 
     assert snapshot_files(store_root) == before
+
+
+def test_stored_items_are_read_only(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """A stored Item is r--r--r--, so nothing edits it in place by accident."""
+    store_item(source / "a.jpg", store_root)
+
+    stored = store_root / ITEM_ONE[:2] / f"{ITEM_ONE}.jpg"
+    assert stat.S_IMODE(stored.stat().st_mode) == READ_ONLY_FOR_ALL
 
 
 def test_storing_never_changes_the_source(
