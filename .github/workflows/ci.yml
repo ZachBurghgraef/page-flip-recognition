@@ -34,9 +34,10 @@ jobs:
         if: success() || failure()
         run: uv run --frozen --only-group dev ruff format --check .
 
-  # One job per package, so each suite passes or fails on its own. The ML
-  # Framework's suite runs from its own folder (its own pyproject sets pytest's
-  # rootdir), as it will once it moves to its own repo (ADR 0005).
+  # One job per package, so each suite passes or fails on its own. Both run from
+  # the repo root; pytest takes the ML Framework suite's rootdir and settings from
+  # packages/ml-framework/pyproject.toml, as it will once that package has its
+  # own repo (ADR 0005).
   pytest:
     name: pytest (${{ matrix.suite }})
     runs-on: ubuntu-24.04

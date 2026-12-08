@@ -16,6 +16,15 @@ dependencies = [
     "torch>=2.14.1",
 ]
 
+[dependency-groups]
+# Tools for working on the ML Framework itself (tests, lint), not for using it.
+# The same versions as the workspace root's dev group, so the lock is unchanged
+# while the two share a repo.
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
 [build-system]
 requires = ["uv_build>=0.13.1,<0.14.0"]
 build-backend = "uv_build"
