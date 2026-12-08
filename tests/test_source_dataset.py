@@ -13,6 +13,7 @@ from noise_images import write_noise_images
 
 from page_flip_recognition.source_dataset import (
     NoFramesFoundError,
+    SourceLayoutError,
     default_store_root,
     ingest_source_dataset,
     manifest_hash,
@@ -30,20 +31,20 @@ def store_root(tmp_path: pathlib.Path) -> pathlib.Path:
     return tmp_path / "frame-store"
 
 
-def test_manifest_has_one_row_per_frame(store_root: pathlib.Path) -> None:
+def test_manifest_has_one_record_per_frame(store_root: pathlib.Path) -> None:
     """A Frame's label, Recording, frame index and provider set come from its path."""
     manifest = ingest_source_dataset(FIXTURE, store_root)
 
-    rows = {
-        row.original_path: (
-            row.label,
-            row.recording_id,
-            row.frame_index,
-            row.provider_set,
+    records = {
+        record.original_path: (
+            record.label,
+            record.recording_id,
+            record.frame_index,
+            record.provider_set,
         )
-        for row in manifest.itertuples()
+        for record in manifest.itertuples()
     }
-    assert rows == {
+    assert records == {
         "training/flip/0001_000000001.jpg": ("Flip", "flip/0001", 1, "training"),
         "training/flip/0001_000000002.jpg": ("Flip", "flip/0001", 2, "training"),
         "training/flip/0005_000000003.jpg": ("Flip", "flip/0005", 3, "training"),
@@ -115,22 +116,24 @@ def test_source_folder_is_never_modified(store_root: pathlib.Path) -> None:
     assert _snapshot(FIXTURE) == before
 
 
-def test_manifest_hash_ignores_row_order(store_root: pathlib.Path) -> None:
-    """The hash is over the manifest's content, not the order rows arrive in."""
+def test_manifest_hash_ignores_record_order(store_root: pathlib.Path) -> None:
+    """The hash is over the manifest's content, not the order Records arrive in."""
     manifest = ingest_source_dataset(FIXTURE, store_root)
     shuffled = manifest.sample(frac=1, random_state=0).reset_index(drop=True)
 
     assert manifest_hash(shuffled) == manifest_hash(manifest)
 
 
-def _large_manifest(n_rows: int) -> pd.DataFrame:
+def _large_manifest(n_records: int) -> pd.DataFrame:
     return pd.DataFrame(
         {
-            "file_hash": [f"{i:064x}" for i in range(n_rows)],
-            "original_path": [f"training/flip/0001_{i:09d}.jpg" for i in range(n_rows)],
+            "file_hash": [f"{i:064x}" for i in range(n_records)],
+            "original_path": [
+                f"training/flip/0001_{i:09d}.jpg" for i in range(n_records)
+            ],
             "label": "Flip",
             "recording_id": "flip/0001",
-            "frame_index": range(n_rows),
+            "frame_index": range(n_records),
             "provider_set": "training",
         }
     )
@@ -147,14 +150,14 @@ def _large_manifest(n_rows: int) -> pd.DataFrame:
         ("provider_set", "testing"),
     ],
 )
-@pytest.mark.parametrize("row", [0, 5_000, 11_999])
-def test_manifest_hash_changes_when_any_one_row_changes(
-    row: int, column: str, new_value: object
+@pytest.mark.parametrize("record", [0, 5_000, 11_999])
+def test_manifest_hash_changes_when_any_one_record_changes(
+    record: int, column: str, new_value: object
 ) -> None:
-    """Every field of every row counts, past the 10,000 rows MLflow's digest reads."""
+    """Every field of every Record counts, past MLflow's 10,000-row digest limit."""
     manifest = _large_manifest(12_000)
     changed = manifest.copy()
-    changed.loc[row, column] = new_value
+    changed.loc[record, column] = new_value
 
     assert manifest_hash(changed) != manifest_hash(manifest)
 
@@ -164,7 +167,7 @@ def test_manifest_hash_is_pinned_for_the_fixture(store_root: pathlib.Path) -> No
 
     The expected value is `sha256sum` over the canonical CSV written out by hand:
     header `file_hash,original_path,label,recording_id,frame_index,provider_set`,
-    then one row per fixture Frame sorted by those columns, each line ending in
+    then one line per fixture Frame sorted by those columns, each line ending in
     a Unix newline. If this changes, every logged dataset digest changes with it.
     """
     manifest = ingest_source_dataset(FIXTURE, store_root)
@@ -237,5 +240,27 @@ def test_a_failed_write_leaves_no_frame_and_no_temp_file(
 
     with pytest.raises(OSError, match="simulated I/O error"):
         ingest_source_dataset(FIXTURE, store_root)
+
+    assert _stored_files(store_root) == []
+
+
+@pytest.mark.parametrize(
+    "misfit",
+    [
+        "training/maybe/0001_000000001.jpg",  # unknown label folder
+        "training/flip/0001.jpg",  # no frame index
+        "training/flip/0001_0002_000000001.jpg",  # two underscores
+        "training/flip/0001_first.jpg",  # frame index isn't a number
+    ],
+)
+def test_a_file_that_does_not_fit_the_layout_raises_before_anything_is_stored(
+    tmp_path: pathlib.Path, store_root: pathlib.Path, misfit: str
+) -> None:
+    """The error names the file, and no Frame is stored from a misfit source."""
+    source = tmp_path / "source"
+    write_noise_images(source, ["training/flip/0001_000000001.jpg", misfit])
+
+    with pytest.raises(SourceLayoutError, match=misfit):
+        ingest_source_dataset(source, store_root)
 
     assert _stored_files(store_root) == []
