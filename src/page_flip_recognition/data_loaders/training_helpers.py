@@ -1,16 +1,16 @@
 """The LightningDataModule that feeds Frames to training and validation."""
 
 import lightning as L
+from ml_framework.pipelines import GRAYSCALE, inference_pipeline, training_pipeline
 from torch.utils.data import DataLoader
 
 from page_flip_recognition.data_loaders.get_data_helpers import (
     LazyImageDataset,
     get_raw_data,
 )
-from page_flip_recognition.data_loaders.processing_pipelines import (
-    test_transform,
-    training_transform,
-)
+
+# Page-flip's choice: 512x512 grayscale Frames.
+IMAGE_SHAPE = {"height": 512, "width": 512, "channels": GRAYSCALE}
 
 
 class PageFlipDataModule(L.LightningDataModule):
@@ -29,12 +29,12 @@ class PageFlipDataModule(L.LightningDataModule):
         self.train_dataset = LazyImageDataset(
             image_paths=train_df["images"],
             labels=train_df["labels"],
-            transform=training_transform,
+            transform=training_pipeline(**IMAGE_SHAPE),
         )
         self.test_dataset = LazyImageDataset(
             image_paths=test_df["images"],
             labels=test_df["labels"],
-            transform=test_transform,
+            transform=inference_pipeline(**IMAGE_SHAPE),
         )
         self.batch_size = batch_size
         self.num_workers = num_workers
