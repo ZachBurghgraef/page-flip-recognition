@@ -9,13 +9,14 @@ Tests run on the tiny committed tree in `tests/fixtures/source_dataset` (see
 never on the real data.
 """
 
+import importlib
 import pathlib
 
 import pytest
 from ml_framework.manifest import manifest_hash
-from ml_framework.testing import write_noise_images
+from ml_framework.testing import snapshot_files, write_noise_images
 
-from page_flip_recognition.paths import ITEM_STORE_ROOT
+from page_flip_recognition import paths
 from page_flip_recognition.source_dataset import (
     NoFramesFoundError,
     SourceLayoutError,
@@ -67,10 +68,6 @@ def test_manifest_has_one_record_per_frame(store_root: pathlib.Path) -> None:
     }
 
 
-def _stored_files(store_root: pathlib.Path) -> list[pathlib.Path]:
-    return sorted(p for p in store_root.rglob("*") if p.is_file())
-
-
 def test_identical_frames_are_stored_once(store_root: pathlib.Path) -> None:
     """Six Frames, two with the same content: five stored files, keyed by sha256."""
     manifest = ingest_source_dataset(FIXTURE, store_root)
@@ -84,39 +81,30 @@ def test_identical_frames_are_stored_once(store_root: pathlib.Path) -> None:
         "b17d85ca321e9949c95e6a85e5a1bfb8c075ef41740794250207534f7619f454"
     )
 
-    stored = _stored_files(store_root)
+    stored = snapshot_files(store_root)
     assert len(stored) == DISTINCT_FRAME_FILES
     source_contents = {p.read_bytes() for p in FIXTURE.rglob("*.jpg")}
-    assert {p.read_bytes() for p in stored} == source_contents
-
-
-def _snapshot(root: pathlib.Path) -> dict[pathlib.Path, tuple[bytes, int]]:
-    """Every file under `root` with its content and modification time."""
-    return {
-        p.relative_to(root): (p.read_bytes(), p.stat().st_mtime_ns)
-        for p in root.rglob("*")
-        if p.is_file()
-    }
+    assert {content for content, _ in stored.values()} == source_contents
 
 
 def test_ingesting_twice_changes_nothing(store_root: pathlib.Path) -> None:
     """A second ingest adds no files, rewrites none, and returns the same Manifest."""
     first = ingest_source_dataset(FIXTURE, store_root)
-    store_after_first = _snapshot(store_root)
+    store_after_first = snapshot_files(store_root)
 
     second = ingest_source_dataset(FIXTURE, store_root)
 
-    assert _snapshot(store_root) == store_after_first
+    assert snapshot_files(store_root) == store_after_first
     assert second.equals(first)
 
 
 def test_source_folder_is_never_modified(store_root: pathlib.Path) -> None:
     """The Source Dataset is read, never written."""
-    before = _snapshot(FIXTURE)
+    before = snapshot_files(FIXTURE)
 
     ingest_source_dataset(FIXTURE, store_root)
 
-    assert _snapshot(FIXTURE) == before
+    assert snapshot_files(FIXTURE) == before
 
 
 def test_manifest_hash_is_pinned_for_the_fixture(store_root: pathlib.Path) -> None:
@@ -143,10 +131,16 @@ def test_ingest_needs_a_store_root() -> None:
 def test_page_flips_item_store_is_under_the_repo_root_not_the_working_dir(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Page-flip's own store root names the same folder from any working dir."""
+    """Page-flip's own store root names the same folder from any working dir.
+
+    The paths module is reloaded after the chdir, so its paths are worked out
+    afresh from the new working directory, not remembered from import time.
+    """
     monkeypatch.chdir(tmp_path)
 
-    assert ITEM_STORE_ROOT == REPO_ROOT / "outputs" / "item-store"
+    reloaded = importlib.reload(paths)
+
+    assert reloaded.ITEM_STORE_ROOT == REPO_ROOT / "outputs" / "item-store"
 
 
 def test_a_source_with_no_frames_raises(
@@ -210,4 +204,4 @@ def test_a_file_that_does_not_fit_the_layout_raises_before_anything_is_stored(
     with pytest.raises(SourceLayoutError, match=misfit):
         ingest_source_dataset(source, store_root)
 
-    assert _stored_files(store_root) == []
+    assert snapshot_files(store_root) == {}

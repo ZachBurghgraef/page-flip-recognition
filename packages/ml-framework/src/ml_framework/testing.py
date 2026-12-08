@@ -1,4 +1,7 @@
-"""Write trees of random-noise JPEGs, to test how a system works without real data.
+"""Test helpers: noise-image trees and snapshots of every file under a folder.
+
+Noise trees test how a system works without real data; snapshots show what a
+step added, removed or rewrote.
 
 Nothing here knows about any one Project's layout or file names: callers pass
 the relative paths they need (or build them with `paths_per_folder`). Any
@@ -42,3 +45,15 @@ def write_noise_images(
         Image.fromarray(pixels).save(path, format="JPEG", quality=90)
         written.append(path)
     return written
+
+
+def snapshot_files(root: pathlib.Path) -> dict[pathlib.Path, tuple[bytes, int]]:
+    """Map every file under `root` (by relative path) to its content and mtime_ns.
+
+    Two equal snapshots mean nothing was added, removed, rewritten or touched.
+    """
+    return {
+        path.relative_to(root): (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    }

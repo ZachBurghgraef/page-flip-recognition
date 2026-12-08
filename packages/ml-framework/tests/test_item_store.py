@@ -5,6 +5,7 @@ import pathlib
 import pytest
 
 from ml_framework.item_store import store_item
+from ml_framework.testing import snapshot_files
 
 # Expected values from `printf '<content>' | sha256sum`.
 ITEM_ONE = "1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738"
@@ -28,15 +29,6 @@ def store_root(tmp_path: pathlib.Path) -> pathlib.Path:
     return tmp_path / "item-store"
 
 
-def _stored(store_root: pathlib.Path) -> dict[pathlib.Path, tuple[bytes, int]]:
-    """Every file in the store with its content and modification time."""
-    return {
-        p.relative_to(store_root): (p.read_bytes(), p.stat().st_mtime_ns)
-        for p in store_root.rglob("*")
-        if p.is_file()
-    }
-
-
 def test_store_item_returns_the_sha256_of_the_content(
     source: pathlib.Path, store_root: pathlib.Path
 ) -> None:
@@ -53,7 +45,7 @@ def test_identical_content_is_stored_once(
     for name in ("a.jpg", "b.jpg", "c.jpg"):
         store_item(source / name, store_root)
 
-    contents = sorted(content for content, _ in _stored(store_root).values())
+    contents = sorted(content for content, _ in snapshot_files(store_root).values())
     assert contents == [b"item one", b"item two"]
 
 
@@ -62,23 +54,23 @@ def test_storing_again_adds_and_rewrites_nothing(
 ) -> None:
     """A second store of the same content leaves the store byte- and mtime-equal."""
     store_item(source / "a.jpg", store_root)
-    before = _stored(store_root)
+    before = snapshot_files(store_root)
 
     store_item(source / "a.jpg", store_root)
     store_item(source / "c.jpg", store_root)
 
-    assert _stored(store_root) == before
+    assert snapshot_files(store_root) == before
 
 
 def test_storing_never_changes_the_source(
     source: pathlib.Path, store_root: pathlib.Path
 ) -> None:
     """The source file is read, never written."""
-    before = _stored(source)
+    before = snapshot_files(source)
 
     store_item(source / "a.jpg", store_root)
 
-    assert _stored(source) == before
+    assert snapshot_files(source) == before
 
 
 def test_a_failed_write_leaves_no_item_and_no_temp_file(
@@ -94,4 +86,4 @@ def test_a_failed_write_leaves_no_item_and_no_temp_file(
     with pytest.raises(OSError, match="simulated I/O error"):
         store_item(source / "a.jpg", store_root)
 
-    assert _stored(store_root) == {}
+    assert snapshot_files(store_root) == {}
