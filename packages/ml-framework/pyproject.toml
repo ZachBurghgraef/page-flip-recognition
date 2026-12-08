@@ -1,0 +1,44 @@
+[project]
+name = "ml-framework"
+version = "0.1.0"
+description = "Project-independent machinery for storing data, versioning Dataset Variants and running Experiments"
+readme = "README.md"
+requires-python = "==3.12.15"
+dependencies = [
+    "albumentations>=2.0.8",
+    "lightning>=2.6.6",
+    "mlflow>=3.18.0",
+    "numpy>=2.5.4",
+    "opencv-python-headless>=5.0.0.93",
+    "optuna>=5.1.0",
+    "pandas>=3.1.1",
+    "pillow>=13.0.0",
+    "torch>=2.14.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+# Every rule set is on. Each ignore below names why it can't apply here.
+select = ["ALL"]
+ignore = [
+    "COM812", # conflicts with `ruff format`, per the ruff docs
+    "CPY001", # copyright headers: the repo has no licence policy
+    "D203",   # incompatible with D211 (no blank line before class docstring)
+    "D213",   # incompatible with D212 (summary on the first docstring line)
+    "N812",   # `L`, `F`, `A` are Lightning's, PyTorch's and Albumentations' own conventions
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",   # pytest is built on bare `assert`
+    "INP001", # tests/ is not a package
+]

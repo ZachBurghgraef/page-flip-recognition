@@ -8,6 +8,12 @@ supported-markers = [
     "sys_platform == 'linux'",
 ]
 
+[manifest]
+members = [
+    "ml-framework",
+    "page-flip-recognition",
+]
+
 [[package]]
 name = "absl-py"
 version = "2.5.1"
@@ -849,6 +855,35 @@ wheels = [
 ]
 
 [[package]]
+name = "ml-framework"
+version = "0.1.0"
+source = { editable = "packages/ml-framework" }
+dependencies = [
+    { name = "albumentations" },
+    { name = "lightning" },
+    { name = "mlflow" },
+    { name = "numpy" },
+    { name = "opencv-python-headless" },
+    { name = "optuna" },
+    { name = "pandas" },
+    { name = "pillow" },
+    { name = "torch" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "albumentations", specifier = ">=2.0.8" },
+    { name = "lightning", specifier = ">=2.6.6" },
+    { name = "mlflow", specifier = ">=3.18.0" },
+    { name = "numpy", specifier = ">=2.5.4" },
+    { name = "opencv-python-headless", specifier = ">=5.0.0.93" },
+    { name = "optuna", specifier = ">=5.1.0" },
+    { name = "pandas", specifier = ">=3.1.1" },
+    { name = "pillow", specifier = ">=13.0.0" },
+    { name = "torch", specifier = ">=2.14.1", index = "https://download.pytorch.org/whl/cu126" },
+]
+
+[[package]]
 name = "mlflow"
 version = "3.18.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1269,6 +1304,7 @@ dependencies = [
     { name = "captum" },
     { name = "graphviz" },
     { name = "lightning" },
+    { name = "ml-framework" },
     { name = "mlflow" },
     { name = "numpy" },
     { name = "optuna" },
@@ -1295,6 +1331,7 @@ requires-dist = [
     { name = "captum", specifier = ">=0.9.0" },
     { name = "graphviz", specifier = ">=0.21" },
     { name = "lightning", specifier = ">=2.6.6" },
+    { name = "ml-framework", editable = "packages/ml-framework" },
     { name = "mlflow", specifier = ">=3.18.0" },
     { name = "numpy", specifier = ">=2.5.4" },
     { name = "optuna", specifier = ">=5.1.0" },
