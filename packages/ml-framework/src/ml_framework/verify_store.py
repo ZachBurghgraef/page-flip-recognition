@@ -6,8 +6,8 @@ Usage: python -m ml_framework.verify_store STORE_ROOT [--manifest CSV]
 
 `--manifest` names a CSV with a `file_hash` column, such as a saved Manifest.
 Exits 0 when every stored Item is intact and every hash in the CSV has one, 1
-otherwise; orphans are printed but don't fail the check. See `verify_store` for
-what is checked and what is changed.
+otherwise. Orphans, unknown files and duplicates are printed but don't fail the
+check. See `verify_store` and `StoreReport` for what is checked and changed.
 """
 
 import argparse
