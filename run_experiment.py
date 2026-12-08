@@ -1,4 +1,4 @@
-"""Run the TestNet Study: tune BaselineCNN on the provider's Split."""
+"""Run the BaselineCNN Study: tune BaselineCNN on the provider's Split."""
 
 import logging
 
@@ -14,8 +14,8 @@ from page_flip_recognition.paths import OUTPUTS
 logging.basicConfig(level=logging.INFO)
 
 run_config = {
-    "experiment_name": "TestNet_Early_Stop",
-    "study_name": "TestNetv1_Study",
+    "experiment_name": "BaselineCNN_Early_Stop",
+    "study_name": "BaselineCNNv1_Study",
     "tracking_uri": f"sqlite:///{OUTPUTS / 'mlflow.db'}",
     "optuna_storage": f"sqlite:///{OUTPUTS / 'optuna.db'}",
     "checkpoint_dir": str(OUTPUTS / "checkpoints"),
