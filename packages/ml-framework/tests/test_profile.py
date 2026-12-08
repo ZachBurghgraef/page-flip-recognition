@@ -162,3 +162,83 @@ def test_a_grouped_split_clears_the_leakage_flag() -> None:
 
     assert profile.leaking is False
     assert profile.leaking_groups == []
+
+
+# Viability is worked from expected counts: floor(share of the set x examples of
+# the label), against 30 per label per set. Cross-validation takes a 20% Test
+# set, then five folds over the rest, so each fold's Validation part is 16% and
+# its Training part 64%.
+@pytest.mark.parametrize(
+    ("label_counts", "viable"),
+    [
+        # 300: 70/10/20 Validation 30; cross-validation Validation 48, Test 60.
+        ({"a": 300, "b": 300}, {"70/10/20": True, "60/20/20": True, "cv": True}),
+        # 299: 70/10/20 Validation 29; 60/20/20 Validation and Test 59;
+        # cross-validation Validation 47, Test 59.
+        ({"a": 299, "b": 299}, {"70/10/20": False, "60/20/20": True, "cv": True}),
+        # 150: 60/20/20 Validation 30; cross-validation Validation 24.
+        ({"a": 150, "b": 150}, {"70/10/20": False, "60/20/20": True, "cv": False}),
+        # 149: 60/20/20 Validation and Test 29.
+        ({"a": 149, "b": 149}, {"70/10/20": False, "60/20/20": False, "cv": False}),
+        # Every label must reach 30: `b` alone holds the others back.
+        ({"a": 1000, "b": 149}, {"70/10/20": False, "60/20/20": False, "cv": False}),
+    ],
+)
+def test_a_split_strategy_is_viable_when_every_label_reaches_30_in_every_set(
+    label_counts: dict[str, int], viable: dict[str, bool]
+) -> None:
+    """Each Split Strategy is reported; none is chosen."""
+    manifest = _one_group_per_item(label_counts, "training")
+
+    profile = profile_dataset(manifest, unit=Unit.ITEM)
+
+    assert {
+        strategy: profile.split_viability[strategy].viable
+        for strategy in ("70/10/20", "60/20/20", "cross-validation")
+    } == {
+        "70/10/20": viable["70/10/20"],
+        "60/20/20": viable["60/20/20"],
+        "cross-validation": viable["cv"],
+    }
+
+
+def test_viability_is_counted_in_the_unit() -> None:
+    """300 Items per label, but only 150 Groups of two: 70/10/20 isn't viable."""
+    manifest = _manifest(
+        {
+            (label, f"{label}-{index}", "training"): 2
+            for label in ("a", "b")
+            for index in range(150)
+        }
+    )
+
+    assert profile_dataset(manifest, unit=Unit.ITEM).split_viability["70/10/20"].viable
+    assert (
+        not profile_dataset(manifest, unit=Unit.GROUP)
+        .split_viability["70/10/20"]
+        .viable
+    )
+
+
+def test_the_minimum_examples_per_set_is_configurable() -> None:
+    """At 24, 150 per label make cross-validation viable (Validation 24)."""
+    manifest = _one_group_per_item({"a": 150, "b": 150}, "training")
+
+    profile = profile_dataset(manifest, unit=Unit.ITEM, min_examples_per_set=24)
+
+    assert profile.split_viability["cross-validation"].viable
+
+
+@pytest.mark.parametrize(
+    ("per_label", "flagged"),
+    [(299, True), (150, True), (300, False), (149, False)],
+)
+def test_60_20_20_viable_but_70_10_20_not_is_flagged(
+    per_label: int, *, flagged: bool
+) -> None:
+    """Flagged only when 60/20/20 is viable and 70/10/20 isn't."""
+    manifest = _one_group_per_item({"a": per_label, "b": per_label}, "training")
+
+    profile = profile_dataset(manifest, unit=Unit.ITEM)
+
+    assert profile.viable_at_60_20_20_not_70_10_20 is flagged
