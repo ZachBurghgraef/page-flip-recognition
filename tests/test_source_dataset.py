@@ -1,22 +1,25 @@
-"""Ingest the Source Dataset into the frame store and hash its manifest.
+"""Ingest page-flip's Source Dataset into an Item Store and build its Manifest.
+
+Storing Items and hashing Manifests are the ML Framework's, tested at their own
+seams in packages/ml-framework/tests. These tests cover what page-flip adds:
+reading each Frame's label, Recording (its Group) and Wave off its path.
 
 Tests run on the tiny committed tree in `tests/fixtures/source_dataset` (see
-`make_source_dataset.py` there) or on noise trees written by `noise_images`,
+`make_source_dataset.py` there) or on noise trees from `ml_framework.testing`,
 never on the real data.
 """
 
 import pathlib
 
-import pandas as pd
 import pytest
+from ml_framework.manifest import manifest_hash
 from ml_framework.testing import write_noise_images
 
+from page_flip_recognition.paths import ITEM_STORE_ROOT
 from page_flip_recognition.source_dataset import (
     NoFramesFoundError,
     SourceLayoutError,
-    default_store_root,
     ingest_source_dataset,
-    manifest_hash,
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -27,20 +30,20 @@ DISTINCT_FRAME_FILES = 5
 
 @pytest.fixture
 def store_root(tmp_path: pathlib.Path) -> pathlib.Path:
-    """Give each test an empty frame store."""
-    return tmp_path / "frame-store"
+    """Give each test an empty Item Store."""
+    return tmp_path / "item-store"
 
 
 def test_manifest_has_one_record_per_frame(store_root: pathlib.Path) -> None:
-    """A Frame's label, Recording, frame index and provider set come from its path."""
+    """A Frame's label, Group (Recording), frame index and Wave come from its path."""
     manifest = ingest_source_dataset(FIXTURE, store_root)
 
     records = {
         record.original_path: (
             record.label,
-            record.recording_id,
+            record.group,
             record.frame_index,
-            record.provider_set,
+            record.wave,
         )
         for record in manifest.itertuples()
     }
@@ -97,7 +100,7 @@ def _snapshot(root: pathlib.Path) -> dict[pathlib.Path, tuple[bytes, int]]:
 
 
 def test_ingesting_twice_changes_nothing(store_root: pathlib.Path) -> None:
-    """A second ingest adds no files, rewrites none, and returns the same manifest."""
+    """A second ingest adds no files, rewrites none, and returns the same Manifest."""
     first = ingest_source_dataset(FIXTURE, store_root)
     store_after_first = _snapshot(store_root)
 
@@ -116,74 +119,34 @@ def test_source_folder_is_never_modified(store_root: pathlib.Path) -> None:
     assert _snapshot(FIXTURE) == before
 
 
-def test_manifest_hash_ignores_record_order(store_root: pathlib.Path) -> None:
-    """The hash is over the manifest's content, not the order Records arrive in."""
-    manifest = ingest_source_dataset(FIXTURE, store_root)
-    shuffled = manifest.sample(frac=1, random_state=0).reset_index(drop=True)
-
-    assert manifest_hash(shuffled) == manifest_hash(manifest)
-
-
-def _large_manifest(n_records: int) -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "file_hash": [f"{i:064x}" for i in range(n_records)],
-            "original_path": [
-                f"training/flip/0001_{i:09d}.jpg" for i in range(n_records)
-            ],
-            "label": "Flip",
-            "recording_id": "flip/0001",
-            "frame_index": range(n_records),
-            "provider_set": "training",
-        }
-    )
-
-
-@pytest.mark.parametrize(
-    ("column", "new_value"),
-    [
-        ("file_hash", "f" * 64),
-        ("original_path", "testing/flip/0001_999999999.jpg"),
-        ("label", "Not-flip"),
-        ("recording_id", "flip/0002"),
-        ("frame_index", 999_999_999),
-        ("provider_set", "testing"),
-    ],
-)
-@pytest.mark.parametrize("record", [0, 5_000, 11_999])
-def test_manifest_hash_changes_when_any_one_record_changes(
-    record: int, column: str, new_value: object
-) -> None:
-    """Every field of every Record counts, past MLflow's 10,000-row digest limit."""
-    manifest = _large_manifest(12_000)
-    changed = manifest.copy()
-    changed.loc[record, column] = new_value
-
-    assert manifest_hash(changed) != manifest_hash(manifest)
-
-
 def test_manifest_hash_is_pinned_for_the_fixture(store_root: pathlib.Path) -> None:
-    """The hash is stable across runs and machines.
+    """The fixture's Manifest has a known hash, stable across runs and machines.
 
     The expected value is `sha256sum` over the canonical CSV written out by hand:
-    header `file_hash,original_path,label,recording_id,frame_index,provider_set`,
-    then one line per fixture Frame sorted by those columns, each line ending in
-    a Unix newline. If this changes, every logged dataset digest changes with it.
+    header `file_hash,frame_index,group,label,original_path,wave` (columns sorted
+    by name), then one line per fixture Frame sorted by those columns, each line
+    ending in a Unix newline. If this changes, every logged digest changes too.
     """
     manifest = ingest_source_dataset(FIXTURE, store_root)
 
     assert manifest_hash(manifest) == (
-        "3fe599f452b0f541cde2035b0cd8c4b0b43d1bbb7c7d5c61883fea89e83a2d03"
+        "429a2fbf4410bf5a189114406daff0a7ad4675c3230209e0aa6440d356ae94ca"
     )
 
 
-def test_default_store_root_is_under_the_repo_root_not_the_working_dir(
+def test_ingest_needs_a_store_root() -> None:
+    """There is no default Item Store: the caller must say where Frames go."""
+    with pytest.raises(TypeError, match="store_root"):
+        ingest_source_dataset(FIXTURE)  # type: ignore[call-arg]
+
+
+def test_page_flips_item_store_is_under_the_repo_root_not_the_working_dir(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Running from another directory still finds the one shared frame store."""
+    """Page-flip's own store root names the same folder from any working dir."""
     monkeypatch.chdir(tmp_path)
 
-    assert default_store_root() == REPO_ROOT / "outputs" / "frame-store"
+    assert ITEM_STORE_ROOT == REPO_ROOT / "outputs" / "item-store"
 
 
 def test_a_source_with_no_frames_raises(
@@ -197,20 +160,20 @@ def test_a_source_with_no_frames_raises(
         ingest_source_dataset(empty, store_root)
 
 
-def test_recordings_are_counted_per_label_across_provider_sets(
+def test_recordings_are_counted_per_label_across_waves(
     tmp_path: pathlib.Path, store_root: pathlib.Path
 ) -> None:
-    """A prefix shared across sets is one Recording; across labels it is two."""
+    """A prefix shared across Waves is one Recording; across labels it is two."""
     frames_per_recording = 3
     recordings = {
         "flip": ["0001", "0002", "0003"],
         "notflip": ["0001", "0004"],
     }
     paths = [
-        f"{provider_set}/{label_folder}/{prefix}_{index:09d}.jpg"
+        f"{wave}/{label_folder}/{prefix}_{index:09d}.jpg"
         for label_folder, prefixes in recordings.items()
         for prefix in prefixes
-        for provider_set in ("training", "testing")
+        for wave in ("training", "testing")
         for index in range(frames_per_recording)
     ]
     source = tmp_path / "source"
@@ -221,27 +184,11 @@ def test_recordings_are_counted_per_label_across_provider_sets(
     n_recordings = sum(len(prefixes) for prefixes in recordings.values())
     assert len(manifest) == len(paths)
     # flip/0001 and notflip/0001 are two Recordings, so none collapse.
-    assert manifest.recording_id.nunique() == n_recordings
-    assert manifest.groupby("label").recording_id.nunique().to_dict() == {
+    assert manifest.group.nunique() == n_recordings
+    assert manifest.groupby("label").group.nunique().to_dict() == {
         "Flip": 3,
         "Not-flip": 2,
     }
-
-
-def test_a_failed_write_leaves_no_frame_and_no_temp_file(
-    store_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If the disk fails mid-write, nothing half-written is left in the store."""
-
-    def failing_fsync(_fd: int) -> None:
-        raise OSError(5, "simulated I/O error")
-
-    monkeypatch.setattr("os.fsync", failing_fsync)
-
-    with pytest.raises(OSError, match="simulated I/O error"):
-        ingest_source_dataset(FIXTURE, store_root)
-
-    assert _stored_files(store_root) == []
 
 
 @pytest.mark.parametrize(

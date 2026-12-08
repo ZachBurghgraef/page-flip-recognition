@@ -1,9 +1,10 @@
-"""Ingest the Source Dataset into a hash-addressed frame store and build its manifest.
+"""Ingest page-flip's Source Dataset into an Item Store and build its Manifest.
 
-See ADR 0001: every Dataset Variant is a manifest over Frame files stored once.
+The ML Framework stores the Items and hashes the Manifest. This module is the
+page-flip part: each Frame's label, Recording (its Group) and Wave are read off
+`<wave>/<flip|notflip>/<prefix>_<frame index>.jpg` (ADR 0002, ADR 0005).
 """
 
-import hashlib
 import pathlib
 import re
 
@@ -17,9 +18,9 @@ MANIFEST_COLUMNS = [
     "file_hash",
     "original_path",
     "label",
-    "recording_id",
+    "group",
     "frame_index",
-    "provider_set",
+    "wave",
 ]
 
 
@@ -31,28 +32,15 @@ class SourceLayoutError(ValueError):
     """A file in the Source Dataset folder doesn't fit its expected layout."""
 
 
-def default_store_root() -> pathlib.Path:
-    """Return `outputs/frame-store/` under the repo root, whatever the working dir.
-
-    The repo root is the nearest folder above this module holding `pyproject.toml`.
-    """
-    for folder in pathlib.Path(__file__).resolve().parents:
-        if (folder / "pyproject.toml").is_file():
-            return folder / "outputs" / "frame-store"
-    msg = f"No pyproject.toml above {__file__}; pass store_root explicitly."
-    raise FileNotFoundError(msg)
-
-
 def ingest_source_dataset(
     source_root: pathlib.Path,
-    store_root: pathlib.Path | None = None,
+    store_root: pathlib.Path,
 ) -> pd.DataFrame:
-    """Store every Frame under `source_root` once and return the manifest.
+    """Store every Frame under `source_root` once and return the Manifest.
 
-    `store_root` defaults to `default_store_root()`.
+    `store_root` is the Item Store's root; page-flip's own is
+    `page_flip_recognition.paths.ITEM_STORE_ROOT`.
     """
-    if store_root is None:
-        store_root = default_store_root()
     frame_paths = sorted(source_root.glob("*/*/*.jpg"))
     if not frame_paths:
         msg = f"No Frames found in {source_root}"
@@ -66,42 +54,25 @@ def ingest_source_dataset(
 
 
 def _describe_frame(path: pathlib.Path, source_root: pathlib.Path) -> dict:
-    """Read a Frame's label, Recording, frame index and provider set off its path.
+    """Read a Frame's label, Recording (its Group), frame index and Wave off its path.
 
     Raise `SourceLayoutError` naming the file if it doesn't fit
-    `<provider set>/<flip|notflip>/<prefix>_<frame index>.jpg`.
+    `<wave>/<flip|notflip>/<prefix>_<frame index>.jpg`.
     """
     relative = path.relative_to(source_root)
-    provider_set, label_folder, _ = relative.parts
+    wave, label_folder, _ = relative.parts
     stem = FRAME_STEM.fullmatch(path.stem)
     if label_folder not in LABEL_BY_FOLDER or stem is None:
         msg = (
             f"{relative.as_posix()} does not fit "
-            "<provider set>/<flip|notflip>/<prefix>_<frame index>.jpg"
+            "<wave>/<flip|notflip>/<prefix>_<frame index>.jpg"
         )
         raise SourceLayoutError(msg)
     prefix, frame_index = stem["prefix"], stem["frame_index"]
     return {
         "original_path": relative.as_posix(),
         "label": LABEL_BY_FOLDER[label_folder],
-        "recording_id": f"{label_folder}/{prefix}",
+        "group": f"{label_folder}/{prefix}",
         "frame_index": int(frame_index),
-        "provider_set": provider_set,
+        "wave": wave,
     }
-
-
-def manifest_hash(manifest: pd.DataFrame) -> str:
-    """Return the sha256 of the manifest's canonical form, as a hex string.
-
-    The canonical form is the manifest columns in a fixed order, one Record per
-    CSV line, Records sorted by every column, with Unix line endings. Record
-    order and index therefore don't count; every field of every Record does.
-    MLflow's digest field takes at most 36 characters, so truncate the result
-    when logging it.
-    """
-    canonical = (
-        manifest[MANIFEST_COLUMNS]
-        .sort_values(MANIFEST_COLUMNS)
-        .to_csv(index=False, lineterminator="\n")
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
