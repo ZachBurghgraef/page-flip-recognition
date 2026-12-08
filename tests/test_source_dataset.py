@@ -9,7 +9,7 @@ import pathlib
 
 import pandas as pd
 import pytest
-from noise_images import write_noise_images
+from ml_framework.testing import write_noise_images
 
 from page_flip_recognition.source_dataset import (
     NoFramesFoundError,

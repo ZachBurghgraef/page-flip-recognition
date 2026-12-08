@@ -2,8 +2,9 @@
 
 import pathlib
 
-from noise_images import paths_per_folder, write_noise_images
 from PIL import Image
+
+from ml_framework.testing import paths_per_folder, write_noise_images
 
 
 def test_paths_per_folder_puts_the_requested_number_in_each_folder() -> None:

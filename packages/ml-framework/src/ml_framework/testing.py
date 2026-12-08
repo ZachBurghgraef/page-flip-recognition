@@ -1,8 +1,8 @@
 """Write trees of random-noise JPEGs, to test how a system works without real data.
 
-Nothing here knows about any one dataset's layout or file names: callers pass
+Nothing here knows about any one Project's layout or file names: callers pass
 the relative paths they need (or build them with `paths_per_folder`). Any
-project-specific naming, such as a Recording prefix, is built by the caller.
+Project-specific naming, such as a Group prefix, is built by the caller.
 """
 
 import pathlib
