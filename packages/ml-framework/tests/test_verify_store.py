@@ -40,7 +40,7 @@ def test_a_clean_store_reports_nothing(store_root: pathlib.Path) -> None:
     report = verify_store(store_root)
 
     assert report == StoreReport(
-        corrupt=(), stray_temps=(), missing=(), orphans=(), unknown=()
+        corrupt=(), stray_temps=(), missing=(), orphans=(), unknown=(), duplicates=()
     )
     assert report.ok
     assert snapshot_files(store_root) == before
@@ -119,6 +119,7 @@ def test_a_store_with_one_of_each_problem_reports_each_once(
         missing=(ITEM_THREE,),
         orphans=(stored_path(store_root, ITEM_TWO, ".jpg"),),
         unknown=(),
+        duplicates=(),
     )
 
 
@@ -184,6 +185,29 @@ def test_a_folder_inside_a_shard_is_unknown_and_the_scrub_goes_on(
     )
     assert report.unknown == (folder,)
     assert folder.is_dir()
+
+
+def test_an_item_stored_under_two_suffixes_reports_every_copy(
+    store_root: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    """The same content from `x.jpg` and `y.JPG` is stored twice, under one hash.
+
+    Both copies are reported as duplicates, and both are orphans when no hash
+    asked for names them; neither fails the check.
+    """
+    upper_case = tmp_path / "source" / "one-again.JPG"
+    upper_case.write_bytes(b"item one")
+    store_item(upper_case, store_root)
+
+    report = verify_store(store_root, [ITEM_TWO])
+
+    copies = (
+        stored_path(store_root, ITEM_ONE, ".JPG"),
+        stored_path(store_root, ITEM_ONE, ".jpg"),
+    )
+    assert report.duplicates == copies
+    assert report.orphans == copies
+    assert report.ok
 
 
 # The command line
@@ -269,3 +293,17 @@ def test_unknown_files_are_printed_but_pass(
 
     assert main([str(store_root)]) == 0
     assert f"unknown (kept): {store_root / 'notes.txt'}" in capsys.readouterr().out
+
+
+def test_duplicates_are_printed_but_pass(
+    store_root: pathlib.Path, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each copy of an Item stored under two names is named; the check passes."""
+    upper_case = tmp_path / "source" / "one-again.JPG"
+    upper_case.write_bytes(b"item one")
+    store_item(upper_case, store_root)
+
+    assert main([str(store_root)]) == 0
+    out = capsys.readouterr().out
+    for suffix in (".JPG", ".jpg"):
+        assert f"duplicate (kept): {stored_path(store_root, ITEM_ONE, suffix)}" in out

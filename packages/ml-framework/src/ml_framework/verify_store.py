@@ -31,12 +31,17 @@ from ml_framework.item_store import (
 class StoreReport:
     """What `verify_store` found, each field sorted.
 
-    `corrupt`: (where found, where quarantined) for each stored file whose
-    content didn't match its name. `stray_temps`: leftover
-    `.partial` files, now deleted. `missing`: hashes asked for with no intact
-    stored Item. `orphans`: stored Items no hash asked for; reported only.
-    `unknown`: anything else in the store, such as a file not named like an
-    Item or a file directly under the root; reported only.
+    - `corrupt`: (where found, where quarantined) for each stored file whose
+      content didn't match its name.
+    - `stray_temps`: leftover `.partial` files, now deleted.
+    - `missing`: hashes asked for with no intact stored Item.
+    - `orphans`: every stored copy of a hash none asked for; reported only.
+    - `unknown`: anything else in the store, such as a file not named like an
+      Item or a file directly under the root; reported only.
+    - `duplicates`: every copy of a hash stored under more than one name (the
+      same content from `x.jpg` and `y.JPG`); reported only.
+
+    Only `corrupt` and `missing` make the store not `ok`.
     """
 
     corrupt: tuple[tuple[pathlib.Path, pathlib.Path], ...]
@@ -44,6 +49,7 @@ class StoreReport:
     missing: tuple[str, ...]
     orphans: tuple[pathlib.Path, ...]
     unknown: tuple[pathlib.Path, ...]
+    duplicates: tuple[pathlib.Path, ...]
 
     @property
     def ok(self) -> bool:
@@ -98,20 +104,23 @@ def verify_store(
         elif name_hash(stored) is None:
             unknown.append(stored)
         elif content_matches_name(stored):
-            intact[name_hash(stored)] = stored
+            intact.setdefault(name_hash(stored), []).append(stored)
         else:
             corrupt.append((stored, quarantine(stored, store_root)))
     missing = orphans = ()
     if file_hashes is not None:
         wanted = set(file_hashes)
         missing = tuple(sorted(wanted - intact.keys()))
-        orphans = tuple(sorted(intact[h] for h in intact.keys() - wanted))
+        orphans = tuple(sorted(p for h in intact.keys() - wanted for p in intact[h]))
     return StoreReport(
         corrupt=tuple(corrupt),
         stray_temps=tuple(stray_temps),
         missing=missing,
         orphans=orphans,
         unknown=tuple(sorted(unknown)),
+        duplicates=tuple(
+            sorted(p for ps in intact.values() if len(ps) > 1 for p in ps)
+        ),
     )
 
 
@@ -137,6 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     lines += [f"missing: {file_hash}" for file_hash in report.missing]
     lines += [f"orphan (kept): {path}" for path in report.orphans]
     lines += [f"unknown (kept): {path}" for path in report.unknown]
+    lines += [f"duplicate (kept): {path}" for path in report.duplicates]
     sys.stdout.writelines(f"{line}\n" for line in lines)
     return 0 if report.ok else 1
 
