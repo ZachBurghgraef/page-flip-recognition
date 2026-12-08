@@ -8,6 +8,7 @@ features mean anything is not tested here.
 import pathlib
 
 import numpy as np
+import torch
 
 from ml_framework.embeddings import embed_images
 from ml_framework.testing import paths_per_folder, write_noise_images
@@ -37,6 +38,7 @@ def test_the_same_images_give_the_same_embeddings(tmp_path: pathlib.Path) -> Non
     paths = write_noise_images(tmp_path, paths_per_folder({"a": 5}), size=(32, 32))
 
     first = embed_images(paths, weights=None, batch_size=2)
+    torch.rand(1)  # Callers use the global RNG in between; it mustn't matter.
     second = embed_images(paths, weights=None, batch_size=5)
 
     np.testing.assert_allclose(first, second, rtol=1e-5, atol=1e-5)
