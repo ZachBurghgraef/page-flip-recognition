@@ -5,7 +5,7 @@ import stat
 
 import pytest
 
-from ml_framework.item_store import store_item
+from ml_framework.item_store import quarantine, store_item
 from ml_framework.testing import snapshot_files, stored_path, tamper
 
 # Expected values from `printf '<content>' | sha256sum`.
@@ -122,6 +122,68 @@ def test_quarantine_keeps_every_bad_copy(
     quarantined = snapshot_files(store_root / "quarantine")
     contents = sorted(content for content, _ in quarantined.values())
     assert contents == [b"first bad copy", b"second bad copy"]
+
+
+def test_quarantine_never_replaces_a_name_already_taken(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """Claiming a quarantine name and taking it is one step, so nothing is lost.
+
+    A dangling link holds the first name: it doesn't `exists()`, but the name is
+    taken all the same, so the bad copy gets the next name and the link stays.
+    """
+    store_item(source / "a.jpg", store_root)
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    tamper(stored, b"item 0ne")
+    (store_root / "quarantine").mkdir()
+    taken = store_root / "quarantine" / f"{ITEM_ONE}.jpg"
+    taken.symlink_to(store_root / "nowhere")
+
+    moved = quarantine(stored, store_root)
+
+    assert moved == store_root / "quarantine" / f"{ITEM_ONE}.jpg.1"
+    assert moved.read_bytes() == b"item 0ne"
+    assert taken.is_symlink()
+
+
+def test_quarantining_a_file_that_is_gone_raises_and_claims_no_name(
+    store_root: pathlib.Path,
+) -> None:
+    """If another process moved the bad copy first, nothing is left behind."""
+    gone = stored_path(store_root, ITEM_ONE, ".jpg")
+    gone.parent.mkdir(parents=True)
+
+    with pytest.raises(FileNotFoundError):
+        quarantine(gone, store_root)
+
+    assert snapshot_files(store_root) == {}
+
+
+def test_a_bad_copy_moved_away_by_another_writer_is_still_repaired(
+    source: pathlib.Path, store_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process quarantining the bad copy first doesn't stop the repair.
+
+    The other process is simulated: it takes the bad copy just before this one
+    tries to.
+    """
+    store_item(source / "a.jpg", store_root)
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    tamper(stored, b"item 0ne")
+    elsewhere = store_root.parent / "other-writer.jpg"
+
+    def other_writer_got_there_first(
+        bad: pathlib.Path, _store_root: pathlib.Path
+    ) -> pathlib.Path:
+        bad.replace(elsewhere)
+        raise FileNotFoundError(bad)
+
+    monkeypatch.setattr(
+        "ml_framework.item_store.quarantine", other_writer_got_there_first
+    )
+
+    assert store_item(source / "a.jpg", store_root) == ITEM_ONE
+    assert stored.read_bytes() == b"item one"
 
 
 def test_storing_never_changes_the_source(

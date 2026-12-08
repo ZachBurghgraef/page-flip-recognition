@@ -11,6 +11,7 @@ what is checked and what is changed.
 """
 
 import argparse
+import contextlib
 import csv
 import dataclasses
 import pathlib
@@ -106,7 +107,8 @@ def verify_store(
         elif content_matches_name(stored):
             intact.setdefault(name_hash(stored), []).append(stored)
         else:
-            corrupt.append((stored, quarantine(stored, store_root)))
+            with contextlib.suppress(FileNotFoundError):  # another run moved it
+                corrupt.append((stored, quarantine(stored, store_root)))
     missing = orphans = ()
     if file_hashes is not None:
         wanted = set(file_hashes)
