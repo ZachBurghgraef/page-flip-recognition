@@ -16,19 +16,19 @@ class LazyImageDataset(Dataset):
         self,
         image_paths: Iterable[pathlib.Path],
         labels: Iterable[int],
-        transform: Callable[..., dict] | None = None,
+        pipeline: Callable[..., dict] | None = None,
     ) -> None:
-        """Store Item paths and labels; `transform` is a Data Pipeline."""
+        """Store Item paths and labels, and the Data Pipeline that prepares each."""
         self.image_paths = list(image_paths)
         self.labels = list(labels)
-        self.transform = transform
+        self.pipeline = pipeline
 
     def __len__(self) -> int:
         """Return the number of Items."""
         return len(self.image_paths)
 
     def __getitem__(self, index: int) -> tuple[np.ndarray | torch.Tensor, torch.Tensor]:
-        """Read, convert to RGB and transform one Item; return it with its label."""
+        """Read one Item as RGB, run the Data Pipeline, and return it with its label."""
         # lazy load when indexed
         img_path = self.image_paths[index]
 
@@ -42,8 +42,7 @@ class LazyImageDataset(Dataset):
 
         label = self.labels[index]
 
-        # Apply transforms
-        if self.transform:
-            augmented = self.transform(image=image)
+        if self.pipeline:
+            augmented = self.pipeline(image=image)
             image = augmented["image"]
         return image, torch.tensor(label, dtype=torch.long)
