@@ -7,7 +7,12 @@ test builds, never computed by the code under test.
 import pandas as pd
 import pytest
 
-from ml_framework.profile import Unit, profile_dataset
+from ml_framework.profile import (
+    DatasetProfile,
+    ManifestShapeError,
+    Unit,
+    profile_dataset,
+)
 
 
 def _manifest(counts: dict[tuple[str, str, str], int]) -> pd.DataFrame:
@@ -242,3 +247,26 @@ def test_60_20_20_viable_but_70_10_20_not_is_flagged(
     profile = profile_dataset(manifest, unit=Unit.ITEM)
 
     assert profile.viable_at_60_20_20_not_70_10_20 is flagged
+
+
+def test_the_profile_round_trips_through_json() -> None:
+    """The profile is stored with its variant as JSON and reads back unchanged."""
+    profile = profile_dataset(_manifest(LEAKING), unit=Unit.GROUP)
+
+    assert DatasetProfile.model_validate_json(profile.model_dump_json()) == profile
+
+
+def test_a_set_name_outside_the_split_is_refused() -> None:
+    """`val` would otherwise be counted as a fourth set."""
+    manifest = _manifest({("a", "a-0", "training"): 1, ("b", "b-0", "val"): 1})
+
+    with pytest.raises(ManifestShapeError, match="val"):
+        profile_dataset(manifest, unit=Unit.ITEM)
+
+
+def test_a_group_with_two_labels_is_refused() -> None:
+    """In the Group unit it would count once per label."""
+    manifest = _manifest({("a", "g-0", "training"): 1, ("b", "g-0", "training"): 1})
+
+    with pytest.raises(ManifestShapeError, match="g-0"):
+        profile_dataset(manifest, unit=Unit.GROUP)

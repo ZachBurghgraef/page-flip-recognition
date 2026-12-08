@@ -43,6 +43,10 @@ SPLIT_STRATEGIES: dict[str, dict[str, Fraction]] = {
 }
 
 
+class ManifestShapeError(ValueError):
+    """The Manifest can't be profiled: an unknown set, or a Group with two labels."""
+
+
 class SplitViability(BaseModel):
     """Whether one Split Strategy gives every label enough examples in every set.
 
@@ -89,6 +93,7 @@ def profile_dataset(
     when every label is expected to have at least `min_examples_per_set`
     examples in every set.
     """
+    _check_shape(manifest)
     counts = _examples(manifest, unit, ["label"])["label"].value_counts()
     shares = counts / counts.sum()
     per_set = _examples_per_set(manifest, unit, sorted(counts.index))
@@ -118,6 +123,19 @@ def profile_dataset(
             viability["60/20/20"].viable and not viability["70/10/20"].viable
         ),
     )
+
+
+def _check_shape(manifest: pd.DataFrame) -> None:
+    """Refuse set names outside the Split, and Groups that carry two labels."""
+    unknown_sets = sorted(set(manifest["set"]) - set(SET_NAMES))
+    if unknown_sets:
+        msg = f"Sets {unknown_sets} are not among {list(SET_NAMES)}"
+        raise ManifestShapeError(msg)
+    labels_per_group = manifest.groupby("group")["label"].nunique()
+    mixed = sorted(str(group) for group in labels_per_group.index[labels_per_group > 1])
+    if mixed:
+        msg = f"Groups {mixed} carry more than one label"
+        raise ManifestShapeError(msg)
 
 
 def _viability(
