@@ -78,12 +78,16 @@ class DatasetProfile(BaseModel):
     min_examples_per_set: int
     split_viability: dict[str, SplitViability]
     viable_at_60_20_20_not_70_10_20: bool
+    effective_sample_size: float | None
+    intraclass_correlation: float | None
+    diversity: float | None
 
 
 def profile_dataset(
     manifest: pd.DataFrame,
     *,
     unit: Unit,
+    embeddings: np.ndarray | None = None,
     imbalance_tolerance: float = 0.10,
     min_examples_per_set: int = 30,
 ) -> DatasetProfile:
@@ -94,8 +98,15 @@ def profile_dataset(
     share; a share on the band's edge is inside it. A Split Strategy is viable
     when every label is expected to have at least `min_examples_per_set`
     examples in every set.
+
+    `embeddings`, one row per Record in Manifest order, give the effective
+    sample size and the diversity (Vendi score). Both are over Items grouped by
+    Group, whatever the Unit; without embeddings they are None.
     """
     _check_shape(manifest)
+    if embeddings is not None and len(embeddings) != len(manifest):
+        msg = f"{len(embeddings)} embeddings for {len(manifest)} Items"
+        raise ManifestShapeError(msg)
     counts = _examples(manifest, unit, ["label"])["label"].value_counts()
     shares = counts / counts.sum()
     per_set = _examples_per_set(manifest, unit, sorted(counts.index))
@@ -124,6 +135,17 @@ def profile_dataset(
         viable_at_60_20_20_not_70_10_20=(
             viability["60/20/20"].viable and not viability["70/10/20"].viable
         ),
+        effective_sample_size=(
+            None
+            if embeddings is None
+            else effective_sample_size(embeddings, list(manifest["group"]))
+        ),
+        intraclass_correlation=(
+            None
+            if embeddings is None
+            else intraclass_correlation(embeddings, list(manifest["group"]))
+        ),
+        diversity=None if embeddings is None else vendi_score(embeddings),
     )
 
 

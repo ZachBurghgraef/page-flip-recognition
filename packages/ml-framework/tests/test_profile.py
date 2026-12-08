@@ -4,6 +4,7 @@ Every expected value here is worked out by hand from the synthetic Manifest the
 test builds, never computed by the code under test.
 """
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -247,6 +248,37 @@ def test_60_20_20_viable_but_70_10_20_not_is_flagged(
     profile = profile_dataset(manifest, unit=Unit.ITEM)
 
     assert profile.viable_at_60_20_20_not_70_10_20 is flagged
+
+
+def test_embeddings_give_the_effective_sample_size_and_diversity() -> None:
+    """Two Groups of two identical Items, the Groups orthogonal.
+
+    ICC is 1, so the effective size is the number of Groups, 2. The cosine
+    kernel over n = 4 has eigenvalues 1/2 and 1/2, so the Vendi score is 2.
+    """
+    manifest = _manifest({("a", "g", "training"): 2, ("b", "h", "test"): 2})
+    embeddings = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])
+
+    profile = profile_dataset(manifest, unit=Unit.ITEM, embeddings=embeddings)
+
+    assert profile.effective_sample_size == pytest.approx(2.0)
+    assert profile.intraclass_correlation == pytest.approx(1.0)
+    assert profile.diversity == pytest.approx(2.0)
+
+
+def test_without_embeddings_the_embedding_measures_are_absent() -> None:
+    """They are None, not zero, so they can't be mistaken for a measurement."""
+    profile = profile_dataset(_manifest(LEAKING), unit=Unit.ITEM)
+
+    assert profile.effective_sample_size is None
+    assert profile.intraclass_correlation is None
+    assert profile.diversity is None
+
+
+def test_embeddings_must_have_one_row_per_item() -> None:
+    """A mismatch would pair Items with the wrong embeddings."""
+    with pytest.raises(ManifestShapeError, match="4 embeddings for 7 Items"):
+        profile_dataset(_manifest(LEAKING), unit=Unit.ITEM, embeddings=np.ones((4, 2)))
 
 
 def test_the_profile_round_trips_through_json() -> None:
