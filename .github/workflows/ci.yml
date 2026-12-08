@@ -34,9 +34,22 @@ jobs:
         if: success() || failure()
         run: uv run --frozen --only-group dev ruff format --check .
 
+  # One job per package, so each suite passes or fails on its own. Both run from
+  # the repo root; pytest takes the ML Framework suite's rootdir and settings from
+  # packages/ml-framework/pyproject.toml, as it will once that package has its
+  # own repo (ADR 0005).
   pytest:
+    name: pytest (${{ matrix.suite }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: page-flip
+            tests: tests
+          - suite: ml-framework
+            tests: packages/ml-framework/tests
     steps:
       - uses: actions/checkout@v4
 
@@ -61,4 +74,4 @@ jobs:
             $(python3 .github/scripts/cuda_packages.py --cpu-pins)
 
       - name: Run pytest
-        run: uv run --no-sync pytest
+        run: uv run --no-sync pytest ${{ matrix.tests }}

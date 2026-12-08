@@ -2,17 +2,24 @@
 
 import logging
 
+from ml_framework.training.optimize import run_optimization
+
 from page_flip_recognition.architectures.test_net import TestingNet
-from page_flip_recognition.data_loaders.training_helpers import PageFlipDataModule
-from page_flip_recognition.training_loops.optimize import run_optimization
+from page_flip_recognition.data_loaders.training_helpers import (
+    ARCHITECTURE_INPUT,
+    PageFlipDataModule,
+)
+from page_flip_recognition.paths import OUTPUTS
 
 logging.basicConfig(level=logging.INFO)
 
 run_config = {
     "experiment_name": "TestNet_Early_Stop",
     "study_name": "TestNetv1_Study",
-    "tracking_uri": r"sqlite:///outputs/mlflow.db",
-    "in_channels": 1,
+    "tracking_uri": f"sqlite:///{OUTPUTS / 'mlflow.db'}",
+    "optuna_storage": f"sqlite:///{OUTPUTS / 'optuna.db'}",
+    "checkpoint_dir": str(OUTPUTS / "checkpoints"),
+    **ARCHITECTURE_INPUT,
     "max_epochs": 100,
     "early_stopping_patience": 10,
     "num_workers": 8,

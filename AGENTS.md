@@ -10,4 +10,4 @@ The five default labels (needs-triage, needs-info, ready-for-agent, ready-for-hu
 
 ### Domain docs
 
-Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root, created only when needed. See `docs/agents/domain.md`.
+Multi-context: `GLOSSARY-MAP.md` points to the page-flip Project's glossary (repo root) and the ML Framework's (`packages/ml-framework/`), each beside its own `docs/adr/`. Project-independent code belongs in `packages/ml-framework/` (ADR 0005). See `docs/agents/domain.md`.

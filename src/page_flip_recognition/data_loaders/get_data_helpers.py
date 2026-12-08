@@ -1,13 +1,8 @@
-"""Read the Source Dataset's Frames and serve them to PyTorch."""
+"""List the Source Dataset's Frames in the provider's Split."""
 
 import pathlib
-from collections.abc import Callable, Iterable
 
-import cv2
-import numpy as np
 import pandas as pd
-import torch
-from torch.utils.data import Dataset
 
 # assuming running from root
 
@@ -54,43 +49,3 @@ def get_raw_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     )
 
     return train_df, test_df
-
-
-class LazyImageDataset(Dataset):
-    """Frames that are read from disk only when indexed."""
-
-    def __init__(
-        self,
-        image_paths: Iterable[pathlib.Path],
-        labels: Iterable[int],
-        transform: Callable[..., dict] | None = None,
-    ) -> None:
-        """Store Frame paths and labels; `transform` is a Data Pipeline."""
-        self.image_paths = list(image_paths)
-        self.labels = list(labels)
-        self.transform = transform
-
-    def __len__(self) -> int:
-        """Return the number of Frames."""
-        return len(self.image_paths)
-
-    def __getitem__(self, index: int) -> tuple[np.ndarray | torch.Tensor, torch.Tensor]:
-        """Read, convert to RGB and transform one Frame; return it with its label."""
-        # lazy load when indexed
-        img_path = self.image_paths[index]
-
-        # Albumentations expects RGB/BGR NumPy arrays while cv2 reads as BGR
-        image = cv2.imread(str(img_path))
-        if image is None:
-            msg = f"Failed to load image at: {img_path}"
-            raise FileNotFoundError(msg)
-
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-        label = self.labels[index]
-
-        # Apply transforms
-        if self.transform:
-            augmented = self.transform(image=image)
-            image = augmented["image"]
-        return image, torch.tensor(label, dtype=torch.long)

@@ -1,9 +1,11 @@
-"""Generate noise-image trees of any size and layout, for testing how systems work."""
+"""Test helpers: noise-image trees of any size and layout, and file snapshots."""
 
+import os
 import pathlib
 
-from noise_images import paths_per_folder, write_noise_images
 from PIL import Image
+
+from ml_framework.testing import paths_per_folder, snapshot_files, write_noise_images
 
 
 def test_paths_per_folder_puts_the_requested_number_in_each_folder() -> None:
@@ -44,3 +46,24 @@ def test_write_noise_images_is_reproducible_from_its_seed(
 
     assert contents(first) == contents(again)
     assert contents(first) != contents(other)
+
+
+def test_a_snapshot_maps_each_file_to_its_content_and_modification_time(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Files in subfolders count, keyed by path relative to the root; folders don't."""
+    (tmp_path / "sub" / "empty").mkdir(parents=True)
+    (tmp_path / "a.txt").write_bytes(b"one")
+    (tmp_path / "sub" / "b.txt").write_bytes(b"two")
+    os.utime(tmp_path / "a.txt", ns=(1, 1_000))
+    os.utime(tmp_path / "sub" / "b.txt", ns=(1, 2_000))
+
+    assert snapshot_files(tmp_path) == {
+        pathlib.Path("a.txt"): (b"one", 1_000),
+        pathlib.Path("sub/b.txt"): (b"two", 2_000),
+    }
+
+
+def test_a_snapshot_of_a_missing_folder_is_empty(tmp_path: pathlib.Path) -> None:
+    """A store that was never written to has nothing in it."""
+    assert snapshot_files(tmp_path / "never-made") == {}

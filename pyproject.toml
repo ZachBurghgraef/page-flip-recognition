@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = "==3.12.15"
 dependencies = [
+    "ml-framework",
     "albumentations>=2.0.8",
     "captum>=0.9.0",
     "graphviz>=0.21",
@@ -39,7 +40,11 @@ name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
+[tool.uv.workspace]
+members = ["packages/*"]
+
 [tool.uv.sources]
+ml-framework = { workspace = true }
 torch = { index = "pytorch-cu126" }
 torchvision = { index = "pytorch-cu126" }
 torchaudio = { index = "pytorch-cu126" }
