@@ -7,7 +7,7 @@ from torch import nn
 from torchmetrics.classification import BinaryAccuracy, BinaryPrecision, BinaryRecall
 
 
-class TestingNet(L.LightningModule):
+class BaselineCNN(L.LightningModule):
     """Three conv blocks and a dense head that output one Flip logit per Frame."""
 
     def __init__(
