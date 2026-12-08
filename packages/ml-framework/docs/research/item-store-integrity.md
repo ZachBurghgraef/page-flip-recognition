@@ -1,4 +1,6 @@
-# Detecting corrupted or truncated Frames in the frame store
+# Detecting corrupted or truncated Items in the Item Store
+
+_Written before ADR 0005, when the Item Store was called the frame store and lived at `outputs/frame-store`; paths and timings below are as measured then._
 
 Researched 2026-12-07 against **git v2.47.0, dvc-data 3.18.3 / dvc-objects 5.3.1, git-annex 10.20250520, restic v0.20.0, borg 1.4.5, kubo v0.43.2 (go-ds-flatfs v0.6.1), OCI image-spec v1.1.1 and containerd v2.4.3**. Source links point at those tags. Timings were measured on this machine (i7-8700K, ext4 under WSL2, Python 3.14.4, OpenSSL 3.5.5) against `outputs/frame-store` at commit `2e15979`. The scripts live outside the repo.
 
@@ -14,7 +16,7 @@ Scope: the owner has decided to **keep the `.jpg` extension** and the **`.partia
 
 ---
 
-## 1. What the frame store does today
+## 1. What the Item Store did when this was written
 
 `_store_frame` ([source_dataset.py](../../src/page_flip_recognition/source_dataset.py), lines 39-51):
 
