@@ -17,7 +17,7 @@ A set of **Items** that must stay together in one set of a **Split**, because th
 _Avoid_: cluster, batch, sequence
 
 **Item Store**:
-Where a **Project** keeps each **Item** once, under the hash of its content. Each **Project** has its own.
+Where a **Project** keeps each **Item** once, under the hash of its content. Each **Project** has its own. It is moved only as a whole, never in parts.
 _Avoid_: frame store, file store, cache
 
 **Quarantine**:

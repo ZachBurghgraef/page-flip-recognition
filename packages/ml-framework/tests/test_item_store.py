@@ -5,7 +5,7 @@ import stat
 
 import pytest
 
-from ml_framework.item_store import quarantine, store_item
+from ml_framework.item_store import ShardNotAFolderError, quarantine, store_item
 from ml_framework.testing import (
     quarantine_path,
     quarantined_contents,
@@ -182,6 +182,39 @@ def test_a_quarantine_that_cannot_move_its_entry_claims_no_name(
         stored.parent.chmod(0o755)
 
     assert list(quarantine_path(store_root, "").iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["link", "file"])
+def test_a_shard_that_is_not_a_plain_folder_is_refused_and_left_alone(
+    source: pathlib.Path, store_root: pathlib.Path, kind: str
+) -> None:
+    """A shard must be a plain folder: a link or a file there stops the store.
+
+    Nothing is moved or deleted; the error says what to do instead.
+    """
+    shard = stored_path(store_root, ITEM_ONE, ".jpg").parent
+    store_root.mkdir()
+    elsewhere = store_root.parent / "elsewhere"
+    elsewhere.mkdir()
+    if kind == "link":
+        shard.symlink_to(elsewhere, target_is_directory=True)
+        expected = "a link to a folder"
+    else:
+        shard.write_bytes(b"not a folder")
+        expected = "a file"
+
+    with pytest.raises(ShardNotAFolderError) as refused:
+        store_item(source / "a.jpg", store_root)
+
+    message = str(refused.value)
+    assert f"{shard} is {expected}, not a folder" in message
+    assert "move the whole store and link its root instead" in message
+    if kind == "link":
+        assert shard.is_symlink()
+        assert list(elsewhere.iterdir()) == []
+    else:
+        assert shard.read_bytes() == b"not a folder"
+    assert not quarantine_path(store_root, "").exists()
 
 
 def test_quarantine_keeps_every_bad_copy(

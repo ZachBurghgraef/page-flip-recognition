@@ -285,6 +285,25 @@ def test_links_in_the_store_are_unknown_never_items(
     assert report.corrupt == ()
 
 
+def test_a_store_whose_root_is_a_link_works_like_any_other(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Moving the whole store and linking its root is the supported way to move it."""
+    real = tmp_path / "other-disk" / "item-store"
+    real.mkdir(parents=True)
+    linked_root = tmp_path / "item-store"
+    linked_root.symlink_to(real, target_is_directory=True)
+    source = tmp_path / "source.jpg"
+    source.write_bytes(b"item one")
+
+    assert store_item(source, linked_root) == ITEM_ONE
+
+    assert stored_path(real, ITEM_ONE, ".jpg").read_bytes() == b"item one"
+    report = verify_store(linked_root, [ITEM_ONE])
+    assert report.ok
+    assert report.unknown == ()
+
+
 # The command line
 
 
@@ -432,3 +451,20 @@ def test_a_missing_store_root_is_a_usage_error(
 
     assert exited.value.code == USAGE_ERROR
     assert f"No Item Store at {tmp_path / 'no-such-store'}" in capsys.readouterr().err
+
+
+def test_a_linked_shard_is_explained_in_the_output(
+    store_root: pathlib.Path, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The line for a linked shard says what it is and what to do instead."""
+    shard = stored_path(store_root, ITEM_ONE, ".jpg").parent
+    elsewhere = tmp_path / "elsewhere"
+    shard.replace(elsewhere)
+    shard.symlink_to(elsewhere, target_is_directory=True)
+
+    main([str(store_root)])
+
+    assert (
+        f"unknown (kept): {shard} (a link to a folder; the store must be plain "
+        "folders: move the whole store and link its root instead)"
+    ) in capsys.readouterr().out

@@ -24,6 +24,7 @@ from typing import Any, NamedTuple
 from ml_framework.item_store import (
     PARTIAL_SUFFIX,
     content_hash,
+    entry_kind,
     iter_store,
     name_hash,
     quarantine,
@@ -171,13 +172,24 @@ def _compare(
     return missing, orphans
 
 
+def _describe_unknown(path: pathlib.Path) -> str:
+    """Name an unknown entry and say what it is; for a link, what to do instead."""
+    kind = entry_kind(path)
+    if path.is_symlink():
+        return (
+            f"{path} ({kind}; the store must be plain folders: move the whole "
+            "store and link its root instead)"
+        )
+    return f"{path} ({kind})"
+
+
 # One output line per finding: the report field, its label, and how to show it.
 _OUTPUT: tuple[tuple[str, str, Callable[[Any], str]], ...] = (
     ("corrupt", "corrupt", lambda q: f"{q.found} -> {q.moved}"),
     ("stray_temps", "stray temp (deleted)", str),
     ("missing", "missing", str),
     ("orphans", "orphan (kept)", str),
-    ("unknown", "unknown (kept)", str),
+    ("unknown", "unknown (kept)", _describe_unknown),
     ("duplicates", "duplicate (kept)", str),
     ("writable", "writable (re-ingest fixes)", str),
     ("misplaced", "misplaced (kept)", str),

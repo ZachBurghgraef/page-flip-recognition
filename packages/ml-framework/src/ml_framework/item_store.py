@@ -6,6 +6,11 @@ and rewritten only to repair it: a stored file whose content no longer matches
 its name is moved to `<root>/quarantine/` and written afresh from the source.
 See docs/research/item-store-integrity.md.
 
+The store must be plain folders: no shard folder may be a link or a file. To
+move a store (to another disk, say), move the whole store and link its root;
+`store_item` refuses a shard that isn't a plain folder rather than writing
+through it.
+
 One writer at a time is assumed: run one ingest, or one `verify_store`, per
 store at once. Overlapping runs are not supported; for one, a `verify_store`
 deletes any `.partial` an ingest is still writing.
@@ -59,6 +64,21 @@ def _write_durably(target: pathlib.Path, data: bytes) -> None:
         os.fsync(folder_fd)
     finally:
         os.close(folder_fd)
+
+
+class ShardNotAFolderError(NotADirectoryError):
+    """A shard of an Item Store is a link or a file, not a plain folder."""
+
+
+def entry_kind(path: pathlib.Path) -> str:
+    """Say what is at `path`, for messages: "a file", "a link to a folder", ..."""
+    if path.is_symlink():
+        if path.is_dir():
+            return "a link to a folder"
+        return "a link to a file" if path.exists() else "a broken link"
+    if path.is_dir():
+        return "a folder"
+    return "a file" if path.is_file() else "something other than a file or folder"
 
 
 def quarantine(stored: pathlib.Path, store_root: pathlib.Path) -> pathlib.Path:
@@ -158,6 +178,17 @@ def _is_real_folder(path: pathlib.Path) -> bool:
     return path.is_dir() and not path.is_symlink()
 
 
+def _refuse_a_shard_that_is_not_a_folder(shard: pathlib.Path) -> None:
+    """Raise `ShardNotAFolderError` if `shard` exists but isn't a plain folder."""
+    if os.path.lexists(shard) and not _is_real_folder(shard):
+        msg = (
+            f"{shard} is {entry_kind(shard)}, not a folder. An Item Store must be "
+            "plain folders: to move it, move the whole store and link its root "
+            "instead."
+        )
+        raise ShardNotAFolderError(msg)
+
+
 def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     """Copy one Item into the store unless an intact copy is already there.
 
@@ -168,10 +199,14 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     went, and it is written afresh from `path`. Anything else at its path, such
     as a folder or a link, is quarantined the same way. Return the sha256 of
     `path`'s content.
+
+    Raise `ShardNotAFolderError`, changing nothing, if the Item's shard is a
+    link or a file rather than a plain folder.
     """
     data = path.read_bytes()
     file_hash = hashlib.sha256(data).hexdigest()
     target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
+    _refuse_a_shard_that_is_not_a_folder(target.parent)
     if _is_regular_file(target) and content_hash(target) == file_hash:
         if stat.S_IMODE(target.stat().st_mode) != STORED_ITEM_MODE:
             target.chmod(STORED_ITEM_MODE)
