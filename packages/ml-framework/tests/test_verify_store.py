@@ -257,6 +257,32 @@ def test_an_item_in_the_wrong_shard_is_misplaced_not_intact(
     assert misplaced.read_bytes() == b"item one"
 
 
+def test_links_in_the_store_are_unknown_never_items(
+    store_root: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    """The store never writes links, so none is taken as an Item or a shard.
+
+    Here a link named like an Item points at the right content, and a link
+    named like a shard points at a folder holding an Item: both are unknown,
+    so the hash they seem to hold is missing.
+    """
+    outside = tmp_path / "outside"
+    (outside / "de").mkdir(parents=True)
+    (outside / "three.jpg").write_bytes(b"item three")
+    (outside / "de" / f"{ITEM_THREE}.jpg").write_bytes(b"item three")
+    link_as_item = stored_path(store_root, ITEM_THREE, ".jpg")
+    link_as_item.parent.mkdir()
+    link_as_item.symlink_to(outside / "three.jpg")
+    link_as_shard = store_root / "df"
+    link_as_shard.symlink_to(outside / "de", target_is_directory=True)
+
+    report = verify_store(store_root, [ITEM_ONE, ITEM_TWO, ITEM_THREE])
+
+    assert report.unknown == (link_as_item, link_as_shard)
+    assert report.missing == (ITEM_THREE,)
+    assert report.corrupt == ()
+
+
 # The command line
 
 

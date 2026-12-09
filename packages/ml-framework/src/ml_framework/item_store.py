@@ -118,13 +118,14 @@ def iter_store(store_root: pathlib.Path) -> Iterator[StoreEntry]:
     """Yield everything in an Item Store except its quarantine, in path order.
 
     The contents of each shard folder are yielded with that shard; anything
-    else directly under the root, including a folder that isn't a shard, is
-    yielded with no shard and not looked into.
+    else directly under the root, including a folder that isn't a shard and a
+    link named like one, is yielded with no shard and not looked into.
     """
     for entry in sorted(store_root.iterdir()):
         if entry.name == QUARANTINE:
             continue
-        if entry.is_dir() and SHARD_NAME.fullmatch(entry.name) is not None:
+        is_folder = entry.is_dir() and not entry.is_symlink()
+        if is_folder and SHARD_NAME.fullmatch(entry.name) is not None:
             for stored in sorted(entry.iterdir()):
                 yield StoreEntry(stored, entry.name)
         else:
@@ -145,7 +146,7 @@ def content_matches_name(stored: pathlib.Path) -> bool:
     return hashlib.sha256(stored.read_bytes()).hexdigest() == name_hash(stored)
 
 
-def _is_regular_file(path: pathlib.Path) -> bool:
+def is_regular_file(path: pathlib.Path) -> bool:
     """Return whether `path` is a regular file itself, not a link to one."""
     return path.is_file() and not path.is_symlink()
 
@@ -164,7 +165,7 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     data = path.read_bytes()
     file_hash = hashlib.sha256(data).hexdigest()
     target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
-    if _is_regular_file(target) and content_matches_name(target):
+    if is_regular_file(target) and content_matches_name(target):
         if stat.S_IMODE(target.stat().st_mode) != STORED_ITEM_MODE:
             target.chmod(STORED_ITEM_MODE)
         return file_hash

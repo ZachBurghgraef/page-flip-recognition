@@ -21,6 +21,7 @@ from collections.abc import Iterable, Sequence
 from ml_framework.item_store import (
     PARTIAL_SUFFIX,
     content_matches_name,
+    is_regular_file,
     iter_store,
     name_hash,
     quarantine,
@@ -89,7 +90,7 @@ def verify_store(
     misplaced = []
     intact_copies_by_hash = {}
     for stored, shard in iter_store(store_root):
-        if shard is None or not stored.is_file():
+        if shard is None or not is_regular_file(stored):
             unknown.append(stored)
         elif stored.name.endswith(PARTIAL_SUFFIX):
             stored.unlink()
