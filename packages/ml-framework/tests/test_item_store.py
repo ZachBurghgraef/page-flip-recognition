@@ -126,6 +126,64 @@ def test_a_truncated_item_is_quarantined_and_repaired(
     assert quarantined_contents(store_root) == [b"item"]
 
 
+def test_a_folder_where_an_item_belongs_is_quarantined_and_replaced(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """Anything at an Item's path that isn't a regular file is damage, not a crash."""
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    stored.mkdir(parents=True)
+    (stored / "inside.txt").write_bytes(b"kept")
+
+    assert store_item(source / "a.jpg", store_root) == ITEM_ONE
+
+    assert stored.read_bytes() == b"item one"
+    moved = quarantine_path(store_root, f"{ITEM_ONE}.jpg")
+    assert (moved / "inside.txt").read_bytes() == b"kept"
+
+
+@pytest.mark.parametrize("link", ["live", "dangling"])
+def test_a_link_where_an_item_belongs_is_quarantined_and_replaced(
+    source: pathlib.Path, store_root: pathlib.Path, link: str
+) -> None:
+    """The store never writes links, so one at an Item's path is replaced.
+
+    Even a link to the right content: the Item must be a file the store owns.
+    """
+    elsewhere = store_root.parent / "elsewhere.jpg"
+    if link == "live":
+        elsewhere.write_bytes(b"item one")
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    stored.parent.mkdir(parents=True)
+    stored.symlink_to(elsewhere)
+
+    store_item(source / "a.jpg", store_root)
+
+    assert not stored.is_symlink()
+    assert stored.read_bytes() == b"item one"
+    assert quarantine_path(store_root, f"{ITEM_ONE}.jpg").is_symlink()
+
+
+@pytest.mark.parametrize("kind", ["file", "folder"])
+def test_a_quarantine_that_cannot_move_its_entry_claims_no_name(
+    store_root: pathlib.Path, kind: str
+) -> None:
+    """If the move fails (here, a read-only shard), no claimed name is left over."""
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    stored.parent.mkdir(parents=True)
+    if kind == "file":
+        stored.write_bytes(b"item 0ne")
+    else:
+        stored.mkdir()
+    stored.parent.chmod(0o555)
+    try:
+        with pytest.raises(PermissionError):
+            quarantine(stored, store_root)
+    finally:
+        stored.parent.chmod(0o755)
+
+    assert list(quarantine_path(store_root, "").iterdir()) == []
+
+
 def test_quarantine_keeps_every_bad_copy(
     source: pathlib.Path, store_root: pathlib.Path
 ) -> None:

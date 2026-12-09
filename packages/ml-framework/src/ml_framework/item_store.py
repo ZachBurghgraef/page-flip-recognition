@@ -62,31 +62,43 @@ def _write_durably(target: pathlib.Path, data: bytes) -> None:
 
 
 def quarantine(stored: pathlib.Path, store_root: pathlib.Path) -> pathlib.Path:
-    """Move a bad stored file to `<store_root>/quarantine/` and return its new path.
+    """Move a bad stored entry to `<store_root>/quarantine/`; return its new path.
 
-    Nothing already in quarantine is overwritten: each name is claimed by
-    creating it exclusively, and a name already taken moves on to the next
-    number (`<name>.1`, `<name>.2`, ...). Raise `FileNotFoundError`, claiming no
-    name, if `stored` is gone.
+    The entry may be a file, a link or a folder. Nothing already in quarantine
+    is overwritten: each name is claimed by creating it exclusively, and a name
+    already taken moves on to the next number (`<name>.1`, `<name>.2`, ...).
+    Raise `FileNotFoundError`, claiming no name, if `stored` is gone.
     """
     folder = store_root / QUARANTINE
     folder.mkdir(exist_ok=True)
-    destination = _claim_name(folder, stored.name)
+    is_folder = stored.is_dir() and not stored.is_symlink()
+    destination = _claim_name(folder, stored.name, is_folder=is_folder)
     try:
         stored.replace(destination)
     except BaseException:
-        destination.unlink(missing_ok=True)
+        if is_folder:
+            destination.rmdir()
+        else:
+            destination.unlink(missing_ok=True)
         raise
     return destination
 
 
-def _claim_name(folder: pathlib.Path, name: str) -> pathlib.Path:
-    """Create the first free one of `name`, `name.1`, `name.2`, ... and return it."""
+def _claim_name(folder: pathlib.Path, name: str, *, is_folder: bool) -> pathlib.Path:
+    """Create the first free one of `name`, `name.1`, ... and return it.
+
+    A folder is claimed as an empty folder, anything else as an empty file, so
+    that the entry can then be renamed over its claim.
+    """
     attempt = 0
     while True:
         candidate = folder / (name if attempt == 0 else f"{name}.{attempt}")
         try:
-            os.close(os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            if is_folder:
+                candidate.mkdir()
+            else:
+                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                os.close(os.open(candidate, flags, 0o600))
         except FileExistsError:
             attempt += 1
         else:
@@ -133,6 +145,11 @@ def content_matches_name(stored: pathlib.Path) -> bool:
     return hashlib.sha256(stored.read_bytes()).hexdigest() == name_hash(stored)
 
 
+def _is_regular_file(path: pathlib.Path) -> bool:
+    """Return whether `path` is a regular file itself, not a link to one."""
+    return path.is_file() and not path.is_symlink()
+
+
 def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     """Copy one Item into the store unless an intact copy is already there.
 
@@ -140,21 +157,22 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     already there is re-hashed. If intact, it is left as is, except that it is
     made read-only if it isn't (as in a store written before Items were). If it
     no longer matches its name, it is quarantined, a warning names where it
-    went, and it is written afresh from `path`. Return the sha256 of `path`'s
-    content.
+    went, and it is written afresh from `path`. Anything else at its path, such
+    as a folder or a link, is quarantined the same way. Return the sha256 of
+    `path`'s content.
     """
     data = path.read_bytes()
     file_hash = hashlib.sha256(data).hexdigest()
     target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
-    if target.exists():
-        if content_matches_name(target):
-            if stat.S_IMODE(target.stat().st_mode) != STORED_ITEM_MODE:
-                target.chmod(STORED_ITEM_MODE)
-            return file_hash
+    if _is_regular_file(target) and content_matches_name(target):
+        if stat.S_IMODE(target.stat().st_mode) != STORED_ITEM_MODE:
+            target.chmod(STORED_ITEM_MODE)
+        return file_hash
+    if os.path.lexists(target):
         quarantined = quarantine(target, store_root)
         logger.warning(
-            "Stored Item %s did not match its hash; moved it to %s and rewrote it "
-            "from %s",
+            "Stored Item %s was not a file matching its hash; moved it to %s and "
+            "rewrote it from %s",
             target,
             quarantined,
             path,
