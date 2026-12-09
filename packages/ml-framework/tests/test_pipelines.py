@@ -28,7 +28,12 @@ from ml_framework.testing import write_noise_images
 def test_the_output_shape_comes_from_the_preprocessing_stages() -> None:
     """Grayscale then a 24x40 resize gives one channel of 24 rows and 40 columns."""
     pipeline = DataPipeline(
-        [image_source(), grayscale(), resize(height=24, width=40), normalize()]
+        [
+            image_source(),
+            grayscale(),
+            resize(height=24, width=40),
+            normalize(mean=0.5, std=0.5),
+        ]
     )
 
     built = pipeline.build()
@@ -40,7 +45,9 @@ def test_the_output_shape_comes_from_the_preprocessing_stages() -> None:
 
 def test_changing_the_resize_stage_alone_changes_the_output_shape() -> None:
     """Without grayscale the three RGB channels stay; the size follows the resize."""
-    pipeline = DataPipeline([image_source(), resize(height=7, width=5), normalize()])
+    pipeline = DataPipeline(
+        [image_source(), resize(height=7, width=5), normalize(mean=0.5, std=0.5)]
+    )
 
     assert pipeline.build().output_shape == ImageShape(
         height=7, width=5, channels=Channels.RGB
@@ -59,7 +66,12 @@ def test_an_augmentation_that_changes_the_shape_is_rejected_at_build_time() -> N
         p=0.0,
     )
     pipeline = DataPipeline(
-        [image_source(), resize(height=24, width=40), crop, normalize()]
+        [
+            image_source(),
+            resize(height=24, width=40),
+            crop,
+            normalize(mean=0.5, std=0.5),
+        ]
     )
 
     with pytest.raises(ValueError, match=r"never_run_crop.*\(24, 40, 3\)"):
@@ -75,7 +87,12 @@ def test_training_runs_the_augmentations_and_evaluation_never_does(
         A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=1.0
     )
     built = DataPipeline(
-        [image_source(), resize(height=24, width=40), mirror, normalize()]
+        [
+            image_source(),
+            resize(height=24, width=40),
+            mirror,
+            normalize(mean=0.5, std=0.5),
+        ]
     ).build()
 
     trained = built.training(item)
@@ -91,7 +108,12 @@ def _declared(*, height: int = 24, mirror_p: float = 0.5) -> DataPipeline:
         A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=mirror_p
     )
     return DataPipeline(
-        [image_source(), resize(height=height, width=40), mirror, normalize()]
+        [
+            image_source(),
+            resize(height=height, width=40),
+            mirror,
+            normalize(mean=0.5, std=0.5),
+        ]
     )
 
 
@@ -141,7 +163,7 @@ def test_the_same_declaration_always_has_the_same_hash() -> None:
                 albumentations_stage(
                     A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=2, p=0.5
                 ),
-                normalize(),
+                normalize(mean=0.5, std=0.5),
             ]
         ),
     ],
@@ -172,7 +194,13 @@ def _mirroring_pipeline() -> DataPipeline:
         A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=1.0
     )
     return DataPipeline(
-        [image_source(), grayscale(), resize(height=24, width=40), mirror, normalize()]
+        [
+            image_source(),
+            grayscale(),
+            resize(height=24, width=40),
+            mirror,
+            normalize(mean=0.5, std=0.5),
+        ]
     )
 
 
@@ -214,7 +242,10 @@ def test_workers_started_without_fork_load_batches_of_the_output_shape(
     ("stages", "problem"),
     [
         ([], "no stages"),
-        ([resize(height=8, width=8), normalize()], "first stage 'resize'"),
+        (
+            [resize(height=8, width=8), normalize(mean=0.5, std=0.5)],
+            "first stage 'resize'",
+        ),
         ([image_source(), image_source()], "second SOURCE 'image_source'"),
     ],
     ids=["empty", "source not first", "two sources"],
@@ -229,7 +260,7 @@ def test_a_stage_list_without_exactly_one_leading_source_is_refused(
 
 def test_a_pipeline_whose_output_size_follows_the_item_size_is_refused() -> None:
     """With no resize, the output is as big as each Item, so there is no one shape."""
-    pipeline = DataPipeline([image_source(), grayscale(), normalize()])
+    pipeline = DataPipeline([image_source(), grayscale(), normalize(mean=0.5, std=0.5)])
 
     with pytest.raises(ValueError, match="does not fix its output size"):
         pipeline.build()

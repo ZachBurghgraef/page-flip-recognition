@@ -178,7 +178,7 @@ def resize(*, height: int, width: int) -> PipelineStage:
     )
 
 
-def normalize(*, mean: float = 0.5, std: float = 0.5) -> PipelineStage:
+def normalize(*, mean: float, std: float) -> PipelineStage:
     """Return the PREPROCESSING stage that scales pixels to (x / 255 - mean) / std."""
     return albumentations_stage(
         A.Normalize,
