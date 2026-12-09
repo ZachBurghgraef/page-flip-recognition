@@ -15,3 +15,7 @@ Multi-context: `GLOSSARY-MAP.md` points to the page-flip Project's glossary (rep
 ### Feature review pages
 
 After a feature PR's review fixes land and before merge, the user reviews it on an HTML page that traces real data through the PR's own code. The agent that built the PR supplies the facts and artifacts; the main session builds and delivers the page. See `docs/agents/feature-review.md`.
+
+### Parallel issues
+
+To work several unblocked issues at once, the main session fans them out to background agents in worktrees, batches their `/tdd` seam questions to the user, and has them build, open PRs and report `/matt-code-review` findings for the user to choose from. This workflow is likely to change soon: confirm with the user that it still holds before following it. See `docs/agents/parallel-issues.md`.
