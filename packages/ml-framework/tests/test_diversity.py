@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from ml_framework.profile import effective_sample_size, vendi_score
+from ml_framework.diversity import effective_sample_size, vendi_score
 
 
 def test_identical_items_within_each_group_count_as_one_example_per_group() -> None:
