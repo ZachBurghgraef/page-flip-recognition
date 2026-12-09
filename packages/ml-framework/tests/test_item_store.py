@@ -1,5 +1,6 @@
 """Keep each Item once in an Item Store, under the sha256 of its content."""
 
+import os
 import pathlib
 import stat
 
@@ -215,6 +216,21 @@ def test_a_shard_that_is_not_a_plain_folder_is_refused_and_left_alone(
     else:
         assert shard.read_bytes() == b"not a folder"
     assert not quarantine_path(store_root, "").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a mode-000 file")
+def test_an_unreadable_item_is_quarantined_and_repaired(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """A stored copy that can't be read can't be checked, so it is replaced."""
+    store_item(source / "a.jpg", store_root)
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    stored.chmod(0o000)
+
+    assert store_item(source / "a.jpg", store_root) == ITEM_ONE
+
+    assert stored.read_bytes() == b"item one"
+    assert quarantine_path(store_root, f"{ITEM_ONE}.jpg").exists()
 
 
 def test_quarantine_keeps_every_bad_copy(

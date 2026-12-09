@@ -23,8 +23,8 @@ from typing import Any, NamedTuple
 
 from ml_framework.item_store import (
     PARTIAL_SUFFIX,
-    content_hash,
     entry_kind,
+    holds_hash,
     iter_store,
     name_hash,
     quarantine,
@@ -45,8 +45,8 @@ class Quarantined(NamedTuple):
 class StoreReport:
     """What `verify_store` found, each field sorted.
 
-    - `corrupt`: each stored file whose content didn't match its name, with
-      where it was found and where it was quarantined.
+    - `corrupt`: each stored file whose content didn't match its name, or that
+      couldn't be read, with where it was found and where it was quarantined.
     - `stray_temps`: leftover `.partial` files, now deleted.
     - `missing`: hashes asked for with no intact stored Item.
     - `orphans`: every stored copy of a hash none asked for; reported only.
@@ -143,7 +143,7 @@ def _scrub(store_root: pathlib.Path) -> _Scrub:
             scrub.unknown.append(stored)
         elif file_hash[:2] != shard:
             scrub.misplaced.append(stored)
-        elif content_hash(stored) == file_hash:
+        elif holds_hash(stored, file_hash):
             scrub.intact_copies_by_hash.setdefault(file_hash, []).append(stored)
         else:
             scrub.corrupt.append(Quarantined(stored, quarantine(stored, store_root)))

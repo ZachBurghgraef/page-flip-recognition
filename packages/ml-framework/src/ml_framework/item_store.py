@@ -163,9 +163,16 @@ def name_hash(stored: pathlib.Path) -> str | None:
     return None if named is None else named["hash"]
 
 
-def content_hash(stored: pathlib.Path) -> str:
-    """Return the sha256 of a stored file's content, as a hex string."""
-    return hashlib.sha256(stored.read_bytes()).hexdigest()
+def holds_hash(stored: pathlib.Path, file_hash: str) -> bool:
+    """Return whether a stored file's content has this sha256.
+
+    A file that can't be read can't be vouched for, so it doesn't.
+    """
+    try:
+        content = stored.read_bytes()
+    except PermissionError:
+        return False
+    return hashlib.sha256(content).hexdigest() == file_hash
 
 
 def _is_regular_file(path: pathlib.Path) -> bool:
@@ -196,9 +203,9 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     already there is re-hashed. If intact, it is left as is, except that it is
     made read-only if it isn't (as in a store written before Items were). If it
     no longer matches its name, it is quarantined, a warning names where it
-    went, and it is written afresh from `path`. Anything else at its path, such
-    as a folder or a link, is quarantined the same way. Return the sha256 of
-    `path`'s content.
+    went, and it is written afresh from `path`; so is one that can't be read.
+    Anything else at its path, such as a folder or a link, is quarantined the
+    same way. Return the sha256 of `path`'s content.
 
     Raise `ShardNotAFolderError`, changing nothing, if the Item's shard is a
     link or a file rather than a plain folder.
@@ -207,7 +214,7 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     file_hash = hashlib.sha256(data).hexdigest()
     target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
     _refuse_a_shard_that_is_not_a_folder(target.parent)
-    if _is_regular_file(target) and content_hash(target) == file_hash:
+    if _is_regular_file(target) and holds_hash(target, file_hash):
         if stat.S_IMODE(target.stat().st_mode) != STORED_ITEM_MODE:
             target.chmod(STORED_ITEM_MODE)
         return file_hash

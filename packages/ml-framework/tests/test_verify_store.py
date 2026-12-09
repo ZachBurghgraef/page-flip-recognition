@@ -305,6 +305,22 @@ def test_a_store_whose_root_is_a_link_works_like_any_other(
     assert report.unknown == ()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a mode-000 file")
+def test_an_unreadable_item_is_reported_as_corrupt(store_root: pathlib.Path) -> None:
+    """An Item that can't be read can't be vouched for: it is quarantined.
+
+    The scrub carries on past it to the other Items.
+    """
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    stored.chmod(0o000)
+
+    report = verify_store(store_root, [ITEM_ONE, ITEM_TWO])
+
+    assert report.corrupt == ((stored, quarantine_path(store_root, f"{ITEM_ONE}.jpg")),)
+    assert report.missing == (ITEM_ONE,)
+    assert not report.ok
+
+
 # The command line
 
 
