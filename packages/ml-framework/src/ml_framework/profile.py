@@ -117,6 +117,8 @@ def profile_dataset(
     if embeddings is not None and len(embeddings) != len(manifest):
         msg = f"{len(embeddings)} embeddings for {len(manifest)} Items"
         raise ManifestShapeError(msg)
+    # Every per-label mapping is keyed by the label's text, so they line up.
+    manifest = manifest.assign(label=manifest["label"].astype(str))
     counts = _examples(manifest, unit, ["label"])["label"].value_counts()
     shares = counts / counts.sum()
     per_set = _examples_per_set(manifest, unit, sorted(counts.index))

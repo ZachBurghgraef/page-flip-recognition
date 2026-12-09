@@ -281,6 +281,29 @@ def test_embeddings_must_have_one_row_per_item() -> None:
         profile_dataset(_manifest(LEAKING), unit=Unit.ITEM, embeddings=np.ones((4, 2)))
 
 
+def test_non_string_labels_are_keyed_by_their_text_everywhere() -> None:
+    """Labels 0 and 1: every per-label mapping uses "0" and "1", so they line up."""
+    manifest = _manifest(
+        {
+            (0, "g-0", "training"): 3,
+            (1, "g-1", "training"): 1,
+            (1, "g-2", "test"): 1,
+        }
+    )
+
+    profile = profile_dataset(manifest, unit=Unit.ITEM)
+
+    assert profile.class_balance == {"0": 0.6, "1": 0.4}
+    assert profile.examples_per_set == {
+        "training": {"0": 3, "1": 1},
+        "test": {"0": 0, "1": 1},
+    }
+    assert profile.class_balance_per_set == {
+        "training": {"0": 0.75, "1": 0.25},
+        "test": {"0": 0.0, "1": 1.0},
+    }
+
+
 def test_the_profile_round_trips_through_json() -> None:
     """The profile is stored with its variant as JSON and reads back unchanged."""
     profile = profile_dataset(_manifest(LEAKING), unit=Unit.GROUP)
