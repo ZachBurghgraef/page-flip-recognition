@@ -17,8 +17,40 @@ A set of **Items** that must stay together in one set of a **Split**, because th
 _Avoid_: cluster, batch, sequence
 
 **Item Store**:
-Where a **Project** keeps each **Item** once, under the hash of its content. Each **Project** has its own.
+Where a **Project** keeps each **Item** once, under the hash of its content. Each **Project** has its own. It is moved only as a whole, never in parts.
 _Avoid_: frame store, file store, cache
+
+**Quarantine**:
+The part of an **Item Store** where a stored copy goes once its content no longer matches its hash. A copy in quarantine is kept for inspection, never used, and never overwritten.
+_Avoid_: bad folder, trash, corrupt store
+
+**Orphan**:
+An **Item** in an **Item Store** that none of the **Manifests** being checked names. It may still belong to another **Dataset Variant**, so it is reported, never deleted.
+_Avoid_: unused file, garbage, dangling Item
+
+**Stray temp**:
+A partly written file left in an **Item Store** by a write that never finished. It was never an **Item** and is safe to delete.
+_Avoid_: partial Item, temp Item, leftover
+
+**Corrupt Item**:
+A stored copy whose content no longer matches its hash, because it was edited, cut short or damaged on disk. It goes to **Quarantine** and is written afresh from its source the next time it is stored.
+_Avoid_: broken file, bad Item, invalid Item
+
+**Unknown entry**:
+Anything in an **Item Store** that is not an **Item**, such as a file not named by a hash, a link, or a file outside the folders Items are kept in. It is reported and left alone.
+_Avoid_: junk, foreign file, stray file
+
+**Duplicate**:
+One of several stored copies of the same content under different names, such as the same bytes arriving once as `.jpg` and once as `.JPG`. Each copy is reported; none is removed.
+_Avoid_: copy, clone, double
+
+**Writable Item**:
+A stored **Item** that is not read-only, as in an **Item Store** written before **Items** were protected. It is intact; storing it again makes it read-only.
+_Avoid_: unprotected file, open Item
+
+**Misplaced Item**:
+A file named like an **Item** but kept where the **Item Store** never looks for that hash. It does not count as stored, so a **Manifest** that needs it finds it missing.
+_Avoid_: lost Item, moved Item, wrong-folder file
 
 **Record**:
 One **Item**'s entry in a **Manifest**: its content hash and what is known about it, including its **Group**.

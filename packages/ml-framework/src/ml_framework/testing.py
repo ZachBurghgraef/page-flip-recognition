@@ -1,7 +1,8 @@
-"""Test helpers: noise-image trees and snapshots of every file under a folder.
+"""Test helpers: noise-image trees, file snapshots, and Item Store paths and damage.
 
 Noise trees test how a system works without real data; snapshots show what a
-step added, removed or rewrote.
+step added, removed or rewrote; `stored_path` and `tamper` find a stored Item
+and damage it the way an accidental edit, truncation or bit rot would.
 
 Nothing here knows about any one Project's layout or file names: callers pass
 the relative paths they need (or build them with `paths_per_folder`). Any
@@ -57,3 +58,34 @@ def snapshot_files(root: pathlib.Path) -> dict[pathlib.Path, tuple[bytes, int]]:
         for path in root.rglob("*")
         if path.is_file()
     }
+
+
+def stored_path(root: pathlib.Path, file_hash: str, suffix: str) -> pathlib.Path:
+    """Return where an Item Store at `root` keeps the Item with this hash and suffix.
+
+    Written out here, not taken from `ml_framework.item_store`, so a test using
+    it checks the store's layout instead of repeating it.
+    """
+    return root / file_hash[:2] / f"{file_hash}{suffix}"
+
+
+def tamper(path: pathlib.Path, content: bytes) -> None:
+    """Overwrite a (possibly read-only) file in place with `content`."""
+    path.chmod(0o600)
+    path.write_bytes(content)
+
+
+def quarantine_path(root: pathlib.Path, name: str) -> pathlib.Path:
+    """Return where an Item Store at `root` keeps the quarantined file `name`.
+
+    Written out here, like `stored_path`, so tests check the layout.
+    """
+    return root / "quarantine" / name
+
+
+def quarantined_contents(root: pathlib.Path) -> list[bytes]:
+    """Return the content of every file in `root`'s quarantine, in file-name order."""
+    folder = quarantine_path(root, "")
+    if not folder.is_dir():
+        return []
+    return [path.read_bytes() for path in sorted(folder.iterdir()) if path.is_file()]

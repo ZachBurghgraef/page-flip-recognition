@@ -13,6 +13,7 @@ import tomllib
 
 PACKAGE_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE = PACKAGE_ROOT / "src" / "ml_framework"
+TESTS = PACKAGE_ROOT / "tests"
 PYPROJECT = tomllib.loads((PACKAGE_ROOT / "pyproject.toml").read_text())
 
 # Words that belong to a Project's domain, never the ML Framework's. Matched as
@@ -57,6 +58,15 @@ def _sources() -> list[pathlib.Path]:
     return sorted(SOURCE.rglob("*.py"))
 
 
+def _tests() -> list[pathlib.Path]:
+    """Return the ML Framework's tests: they leave with it when it moves out.
+
+    This file is exempt: it has to spell out the forbidden words to find them.
+    """
+    this_file = pathlib.Path(__file__).resolve()
+    return sorted(p for p in TESTS.rglob("*.py") if p.resolve() != this_file)
+
+
 def test_the_framework_imports_only_the_stdlib_itself_and_declared_dependencies() -> (
     None
 ):
@@ -71,11 +81,11 @@ def test_the_framework_imports_only_the_stdlib_itself_and_declared_dependencies(
     assert offending == set()
 
 
-def test_the_framework_source_names_no_project_data() -> None:
-    """No Project words in code, comments or docstrings."""
+def test_the_framework_source_and_tests_name_no_project_data() -> None:
+    """No Project words in code, comments, docstrings or test data."""
     offending = [
         f"{path.relative_to(PACKAGE_ROOT)}:{number}: {line.strip()}"
-        for path in _sources()
+        for path in [*_sources(), *_tests()]
         for number, line in enumerate(path.read_text().splitlines(), start=1)
         if FORBIDDEN_WORDS.search(line)
     ]

@@ -5,7 +5,15 @@ import pathlib
 
 from PIL import Image
 
-from ml_framework.testing import paths_per_folder, snapshot_files, write_noise_images
+from ml_framework.testing import (
+    paths_per_folder,
+    quarantine_path,
+    quarantined_contents,
+    snapshot_files,
+    stored_path,
+    tamper,
+    write_noise_images,
+)
 
 
 def test_paths_per_folder_puts_the_requested_number_in_each_folder() -> None:
@@ -67,3 +75,55 @@ def test_a_snapshot_maps_each_file_to_its_content_and_modification_time(
 def test_a_snapshot_of_a_missing_folder_is_empty(tmp_path: pathlib.Path) -> None:
     """A store that was never written to has nothing in it."""
     assert snapshot_files(tmp_path / "never-made") == {}
+
+
+def test_stored_path_follows_the_item_store_layout() -> None:
+    """`<root>/<first two hex digits>/<hash><suffix>`, as ADR 0001 lays it out."""
+    file_hash = "1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738"
+
+    path = stored_path(pathlib.Path("store"), file_hash, ".jpg")
+
+    assert path == pathlib.Path(
+        "store/1d/1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738.jpg"
+    )
+
+
+def test_tamper_overwrites_a_read_only_file_in_place(tmp_path: pathlib.Path) -> None:
+    """A read-only file gets new content at the same path, as an accidental edit."""
+    path = tmp_path / "item.jpg"
+    path.write_bytes(b"original")
+    path.chmod(0o444)
+
+    tamper(path, b"edited")
+
+    assert snapshot_files(tmp_path).keys() == {pathlib.Path("item.jpg")}
+    assert path.read_bytes() == b"edited"
+
+
+def test_quarantine_path_is_under_the_store_roots_quarantine_folder() -> None:
+    """`<root>/quarantine/<name>`, where the Item Store moves bad copies."""
+    path = quarantine_path(pathlib.Path("store"), "abc.jpg.1")
+
+    assert path == pathlib.Path("store/quarantine/abc.jpg.1")
+
+
+def test_quarantined_contents_lists_every_bad_copy_in_name_order(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Contents of each quarantined file, sorted by file name; none when empty."""
+    assert quarantined_contents(tmp_path) == []
+    folder = tmp_path / "quarantine"
+    folder.mkdir()
+    names = ["a.jpg", "a.jpg.1", "a.jpg.2", "b.jpg", "c.jpg", "d.jpg", "e.jpg"]
+    for index in (3, 0, 5, 1, 6, 2, 4):  # neither sorted nor reversed
+        (folder / names[index]).write_bytes(f"copy {index}".encode())
+
+    assert quarantined_contents(tmp_path) == [
+        b"copy 0",
+        b"copy 1",
+        b"copy 2",
+        b"copy 3",
+        b"copy 4",
+        b"copy 5",
+        b"copy 6",
+    ]

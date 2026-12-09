@@ -14,7 +14,13 @@ import pathlib
 
 import pytest
 from ml_framework.manifest import manifest_hash
-from ml_framework.testing import snapshot_files, write_noise_images
+from ml_framework.testing import (
+    quarantined_contents,
+    snapshot_files,
+    stored_path,
+    tamper,
+    write_noise_images,
+)
 
 from page_flip_recognition import paths
 from page_flip_recognition.source_dataset import (
@@ -96,6 +102,36 @@ def test_ingesting_twice_changes_nothing(store_root: pathlib.Path) -> None:
 
     assert snapshot_files(store_root) == store_after_first
     assert second.equals(first)
+
+
+# Expected value from `sha256sum` over the fixture file.
+FRAME_HASH = "b17d85ca321e9949c95e6a85e5a1bfb8c075ef41740794250207534f7619f454"
+FRAME_SOURCE = FIXTURE / "training" / "flip" / "0001_000000001.jpg"
+
+
+@pytest.mark.parametrize(
+    "bad_bytes",
+    [
+        pytest.param(b"not the Frame any more", id="overwritten"),
+        pytest.param(FRAME_SOURCE.read_bytes()[:100], id="truncated"),
+    ],
+)
+def test_reingest_repairs_a_corrupted_frame(
+    store_root: pathlib.Path, bad_bytes: bytes
+) -> None:
+    """A stored Frame overwritten or cut short is repaired by the next ingest.
+
+    The Manifest is unchanged and the bad copy is kept in quarantine.
+    """
+    first = ingest_source_dataset(FIXTURE, store_root)
+    stored = stored_path(store_root, FRAME_HASH, ".jpg")
+    tamper(stored, bad_bytes)
+
+    second = ingest_source_dataset(FIXTURE, store_root)
+
+    assert second.equals(first)
+    assert stored.read_bytes() == FRAME_SOURCE.read_bytes()
+    assert quarantined_contents(store_root) == [bad_bytes]
 
 
 def test_source_folder_is_never_modified(store_root: pathlib.Path) -> None:
