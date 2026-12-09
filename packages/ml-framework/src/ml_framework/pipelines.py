@@ -59,8 +59,9 @@ class PipelineStage:
     """One independently versioned step of a Data Pipeline.
 
     `run` takes an Item's path (for a SOURCE) or an image array (for any other
-    kind) and returns an image array. A SOURCE also gives `blank_item`, a blank
-    decoded image the pipeline uses to compute its output shape without data.
+    kind) and returns an image array. A SOURCE also gives `blank_item`, which
+    returns a blank decoded Item of a given height and width: the pipeline runs
+    blank Items of two sizes to compute its output shape without data.
     An AUGMENTATION may give `run_always`, which applies it with certainty, so
     the shape check at build time can't miss a stage that skipped by chance.
     """
@@ -70,7 +71,7 @@ class PipelineStage:
     kind: StageKind
     params: Mapping[str, object]
     run: Callable[[Any], np.ndarray] = dataclasses.field(compare=False)
-    blank_item: Callable[[], np.ndarray] | None = dataclasses.field(
+    blank_item: Callable[[int, int], np.ndarray] | None = dataclasses.field(
         default=None, compare=False
     )
     run_always: Callable[[np.ndarray], np.ndarray] | None = dataclasses.field(
@@ -86,8 +87,8 @@ def _decode_rgb(path: pathlib.Path) -> np.ndarray:
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
-def _blank_rgb() -> np.ndarray:
-    return np.zeros((32, 32, 3), dtype=np.uint8)
+def _blank_rgb(height: int, width: int) -> np.ndarray:
+    return np.zeros((height, width, 3), dtype=np.uint8)
 
 
 def image_source() -> PipelineStage:
@@ -272,16 +273,35 @@ class DataPipeline:
     def build(self) -> BuiltPipeline:
         """Run a blank Item through the stages to compute the output shape.
 
-        Raise ValueError if any AUGMENTATION changes the shape of its input.
+        Blank Items of two different sizes go in; both must come out the same
+        shape, or the pipeline does not fix its output size. Raise ValueError if
+        it doesn't, or if any AUGMENTATION changes the shape of its input.
         """
+        shapes = {_shape_of(self._run_blank(size)) for size in _PROBE_SIZES}
+        if len(shapes) > 1:
+            msg = (
+                "This pipeline does not fix its output size: blank Items of "
+                f"{_PROBE_SIZES} came out as {sorted(map(str, shapes))}. "
+                "Add a PREPROCESSING stage, such as resize, that sets one size"
+            )
+            raise ValueError(msg)
+        [output_shape] = shapes
+        return BuiltPipeline(output_shape=output_shape, stages=self.stages)
+
+    def _run_blank(self, size: tuple[int, int]) -> np.ndarray:
+        """Run a blank Item of (height, width) through the non-random stages."""
         source, *rest = self.stages
-        image = source.blank_item()
+        image = source.blank_item(*size)
         for stage in rest:
             if stage.kind == StageKind.AUGMENTATION:
                 _check_keeps_shape(stage, image)
             else:
                 image = stage.run(image)
-        return BuiltPipeline(output_shape=_shape_of(image), stages=self.stages)
+        return image
+
+
+# Two blank Item sizes, (height, width), that differ in both height and width.
+_PROBE_SIZES = ((32, 32), (48, 64))
 
 
 def _check_keeps_shape(stage: PipelineStage, image: np.ndarray) -> None:

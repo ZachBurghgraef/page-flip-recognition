@@ -225,3 +225,11 @@ def test_a_stage_list_without_exactly_one_leading_source_is_refused(
     """The list is checked when the pipeline is declared, and the error says why."""
     with pytest.raises(ValueError, match=problem):
         DataPipeline(stages)
+
+
+def test_a_pipeline_whose_output_size_follows_the_item_size_is_refused() -> None:
+    """With no resize, the output is as big as each Item, so there is no one shape."""
+    pipeline = DataPipeline([image_source(), grayscale(), normalize()])
+
+    with pytest.raises(ValueError, match="does not fix its output size"):
+        pipeline.build()
