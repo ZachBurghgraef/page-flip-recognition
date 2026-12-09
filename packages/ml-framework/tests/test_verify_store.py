@@ -24,6 +24,8 @@ from ml_framework.verify_store import StoreReport, main, verify_store
 ITEM_ONE = "1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738"
 ITEM_TWO = "ca53c5144733169a3c67385033b74a01eb190cf78056a5390a3f11aaa750cdf2"
 ITEM_THREE = "de9a322c81b5c44734c08dd734f07fa310df4abd6efadf8855ffaa5debe17aea"
+# argparse's exit status for a bad command line.
+USAGE_ERROR = 2
 
 
 @pytest.fixture
@@ -403,3 +405,30 @@ def test_misplaced_items_are_printed(
 
     assert main([str(store_root)]) == 0
     assert f"misplaced (kept): {misplaced}" in capsys.readouterr().out
+
+
+def test_a_csv_without_file_hash_is_a_usage_error(
+    store_root: pathlib.Path,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A clear message, not a traceback; still a non-zero exit."""
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("original_path,label\nitem_0.jpg,Flip\n")
+
+    with pytest.raises(SystemExit) as exited:
+        main([str(store_root), "--manifest", str(manifest)])
+
+    assert exited.value.code == USAGE_ERROR
+    assert f"{manifest} has no file_hash column" in capsys.readouterr().err
+
+
+def test_a_missing_store_root_is_a_usage_error(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mistyped root gets a clear message, not a traceback."""
+    with pytest.raises(SystemExit) as exited:
+        main([str(tmp_path / "no-such-store")])
+
+    assert exited.value.code == USAGE_ERROR
+    assert f"No Item Store at {tmp_path / 'no-such-store'}" in capsys.readouterr().err

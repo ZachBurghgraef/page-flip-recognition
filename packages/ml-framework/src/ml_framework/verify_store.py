@@ -154,8 +154,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    file_hashes = None if args.manifest is None else _read_file_hashes(args.manifest)
-    report = verify_store(args.store_root, file_hashes)
+    try:
+        file_hashes = (
+            None if args.manifest is None else _read_file_hashes(args.manifest)
+        )
+        report = verify_store(args.store_root, file_hashes)
+    except (FileNotFoundError, ValueError) as error:
+        parser.error(str(error))
 
     lines = [f"corrupt: {found} -> {moved}" for found, moved in report.corrupt]
     lines += [f"stray temp (deleted): {path}" for path in report.stray_temps]
@@ -170,9 +175,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _read_file_hashes(manifest: pathlib.Path) -> list[str]:
-    """Return the `file_hash` column of a CSV."""
+    """Return the `file_hash` column of a CSV; raise `ValueError` if it has none."""
     with manifest.open(newline="") as manifest_file:
-        return [record["file_hash"] for record in csv.DictReader(manifest_file)]
+        records = csv.DictReader(manifest_file)
+        if "file_hash" not in (records.fieldnames or ()):
+            msg = f"{manifest} has no file_hash column"
+            raise ValueError(msg)
+        return [record["file_hash"] for record in records]
 
 
 if __name__ == "__main__":
