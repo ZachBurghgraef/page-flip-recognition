@@ -233,13 +233,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _read_file_hashes(manifest: pathlib.Path) -> list[str]:
-    """Return the `file_hash` column of a CSV; raise `ValueError` if it has none."""
+    """Return the non-blank `file_hash` values of a CSV, stripped of spaces.
+
+    Raise `ValueError` if the CSV has no `file_hash` column.
+    """
     with manifest.open(newline="") as manifest_file:
         records = csv.DictReader(manifest_file)
         if "file_hash" not in (records.fieldnames or ()):
             msg = f"{manifest} has no file_hash column"
             raise ValueError(msg)
-        return [record["file_hash"] for record in records]
+        hashes = ((record["file_hash"] or "").strip() for record in records)
+        return [file_hash for file_hash in hashes if file_hash]
 
 
 if __name__ == "__main__":

@@ -513,3 +513,25 @@ def test_a_file_vanishing_during_the_scrub_is_not_a_usage_error(
 
     with pytest.raises(FileNotFoundError, match=r"vanished\.jpg"):
         main([str(store_root)])
+
+
+def test_blank_and_padded_file_hash_cells_are_read_as_their_hashes(
+    store_root: pathlib.Path,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Spaces around a hash are dropped and an empty cell names nothing.
+
+    So the only finding is the one real missing hash, and nothing is an orphan.
+    """
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text(
+        "original_path,file_hash\n"
+        f"one.jpg, {ITEM_ONE} \n"
+        "blank.jpg,\n"
+        f"two.jpg,{ITEM_TWO}\n"
+        f"three.jpg,{ITEM_THREE}\n"
+    )
+
+    assert main([str(store_root), "--manifest", str(manifest)]) == 1
+    assert capsys.readouterr().out == f"missing: {ITEM_THREE}\n"
