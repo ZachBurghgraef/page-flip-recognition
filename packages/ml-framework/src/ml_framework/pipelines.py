@@ -59,7 +59,7 @@ class PipelineStage:
     """One independently versioned step of a Data Pipeline.
 
     `run` takes an Item's path (for a SOURCE) or an image array (for any other
-    kind) and returns an image array. A SOURCE also gives `example`, a blank
+    kind) and returns an image array. A SOURCE also gives `blank_item`, a blank
     decoded image the pipeline uses to compute its output shape without data.
     An AUGMENTATION may give `run_always`, which applies it with certainty, so
     the shape check at build time can't miss a stage that skipped by chance.
@@ -70,7 +70,7 @@ class PipelineStage:
     kind: StageKind
     params: Mapping[str, object]
     run: Callable[[Any], np.ndarray] = dataclasses.field(compare=False)
-    example: Callable[[], np.ndarray] | None = dataclasses.field(
+    blank_item: Callable[[], np.ndarray] | None = dataclasses.field(
         default=None, compare=False
     )
     run_always: Callable[[np.ndarray], np.ndarray] | None = dataclasses.field(
@@ -98,7 +98,7 @@ def image_source() -> PipelineStage:
         kind=StageKind.SOURCE,
         params={},
         run=_decode_rgb,
-        example=_blank_rgb,
+        blank_item=_blank_rgb,
     )
 
 
@@ -275,7 +275,7 @@ class DataPipeline:
         Raise ValueError if any AUGMENTATION changes the shape of its input.
         """
         source, *rest = self.stages
-        image = source.example()
+        image = source.blank_item()
         for stage in rest:
             if stage.kind == StageKind.AUGMENTATION:
                 _check_keeps_shape(stage, image)
