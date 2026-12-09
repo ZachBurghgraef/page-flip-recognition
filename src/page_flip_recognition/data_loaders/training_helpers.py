@@ -4,24 +4,43 @@ import albumentations as A
 import lightning as L
 from ml_framework.datasets import LazyImageDataset
 from ml_framework.pipelines import (
-    Channels,
-    ImageShape,
-    inference_pipeline,
-    training_pipeline,
+    DataPipeline,
+    PipelineStage,
+    StageKind,
+    albumentations_stage,
+    grayscale,
+    image_source,
+    normalize,
+    resize,
 )
 from torch.utils.data import DataLoader
 
 from page_flip_recognition.data_loaders.get_data_helpers import get_raw_data
 
-# Page-flip's choices: 512x512 grayscale Frames, augmented in training only.
-IMAGE_SHAPE = ImageShape(height=512, width=512, channels=Channels.GRAYSCALE)
-AUGMENTATIONS = [
-    A.Rotate(limit=90, p=0.5),
-    A.HorizontalFlip(p=0.5),
-    A.Blur(blur_limit=3, p=0.2),
-]
-# The Architecture's constructor arguments that must match IMAGE_SHAPE. A plain
-# int, so the hyperparameters saved in a checkpoint stay plain values.
+
+def _augmentation(transform: type[A.BasicTransform], **params: object) -> PipelineStage:
+    return albumentations_stage(
+        transform, kind=StageKind.AUGMENTATION, version=1, **params
+    )
+
+
+# Page-flip's choices: grayscale Frames resized to 512x512, augmented in training
+# only, between the resize and the normalize.
+DATA_PIPELINE = DataPipeline(
+    [
+        image_source(),
+        grayscale(),
+        resize(height=512, width=512),
+        _augmentation(A.Rotate, limit=90, p=0.5),
+        _augmentation(A.HorizontalFlip, p=0.5),
+        _augmentation(A.Blur, blur_limit=3, p=0.2),
+        normalize(mean=0.5, std=0.5),
+    ]
+)
+BUILT_PIPELINE = DATA_PIPELINE.build()
+IMAGE_SHAPE = BUILT_PIPELINE.output_shape
+# The Architecture's constructor arguments, taken from the computed IMAGE_SHAPE.
+# A plain int, so the hyperparameters saved in a checkpoint stay plain values.
 ARCHITECTURE_INPUT = {"in_channels": int(IMAGE_SHAPE.channels)}
 
 
@@ -41,12 +60,12 @@ class PageFlipDataModule(L.LightningDataModule):
         self.train_dataset = LazyImageDataset(
             image_paths=train_df["images"],
             labels=train_df["labels"],
-            pipeline=training_pipeline(IMAGE_SHAPE, augmentations=AUGMENTATIONS),
+            pipeline=BUILT_PIPELINE.training,
         )
         self.test_dataset = LazyImageDataset(
             image_paths=test_df["images"],
             labels=test_df["labels"],
-            pipeline=inference_pipeline(IMAGE_SHAPE),
+            pipeline=BUILT_PIPELINE.evaluation,
         )
         self.batch_size = batch_size
         self.num_workers = num_workers
