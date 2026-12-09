@@ -17,6 +17,8 @@ import os
 import pathlib
 import re
 import tempfile
+from collections.abc import Iterator
+from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +90,32 @@ def _claim_name(folder: pathlib.Path, name: str) -> pathlib.Path:
             attempt += 1
         else:
             return candidate
+
+
+class StoreEntry(NamedTuple):
+    """One thing found in an Item Store by `iter_store`."""
+
+    path: pathlib.Path
+    # The shard folder (`<two hex digits>`) it sits in, or None if it sits
+    # directly under the store root.
+    shard: str | None
+
+
+def iter_store(store_root: pathlib.Path) -> Iterator[StoreEntry]:
+    """Yield everything in an Item Store except its quarantine, in path order.
+
+    The contents of each shard folder are yielded with that shard; anything
+    else directly under the root, including a folder that isn't a shard, is
+    yielded with no shard and not looked into.
+    """
+    for entry in sorted(store_root.iterdir()):
+        if entry.name == QUARANTINE:
+            continue
+        if entry.is_dir() and SHARD_NAME.fullmatch(entry.name) is not None:
+            for stored in sorted(entry.iterdir()):
+                yield StoreEntry(stored, entry.name)
+        else:
+            yield StoreEntry(entry, None)
 
 
 def name_hash(stored: pathlib.Path) -> str | None:

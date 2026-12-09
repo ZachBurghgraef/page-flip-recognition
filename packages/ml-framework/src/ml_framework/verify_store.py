@@ -19,9 +19,8 @@ from collections.abc import Iterable, Sequence
 
 from ml_framework.item_store import (
     PARTIAL_SUFFIX,
-    QUARANTINE,
-    SHARD_NAME,
     content_matches_name,
+    iter_store,
     name_hash,
     quarantine,
 )
@@ -57,24 +56,6 @@ class StoreReport:
         return not self.corrupt and not self.missing
 
 
-def _walk(store_root: pathlib.Path) -> tuple[list[pathlib.Path], list[pathlib.Path]]:
-    """Split what's under `store_root`, quarantine aside, into two sorted lists.
-
-    First everything inside a shard folder (`<two hex digits>/`), then
-    everything else directly under the root.
-    """
-    in_shards = []
-    elsewhere = []
-    for entry in sorted(store_root.iterdir()):
-        if entry.name == QUARANTINE:
-            continue
-        if entry.is_dir() and SHARD_NAME.fullmatch(entry.name) is not None:
-            in_shards.extend(sorted(entry.iterdir()))
-        else:
-            elsewhere.append(entry)
-    return in_shards, elsewhere
-
-
 def verify_store(
     store_root: pathlib.Path, file_hashes: Iterable[str] | None = None
 ) -> StoreReport:
@@ -93,10 +74,10 @@ def verify_store(
         raise FileNotFoundError(msg)
     corrupt = []
     stray_temps = []
-    in_shards, unknown = _walk(store_root)
-    intact = {}
-    for stored in in_shards:
-        if not stored.is_file():
+    unknown = []
+    intact_copies_by_hash = {}
+    for stored, shard in iter_store(store_root):
+        if shard is None or not stored.is_file():
             unknown.append(stored)
         elif stored.name.endswith(PARTIAL_SUFFIX):
             stored.unlink()
@@ -104,14 +85,20 @@ def verify_store(
         elif name_hash(stored) is None:
             unknown.append(stored)
         elif content_matches_name(stored):
-            intact.setdefault(name_hash(stored), []).append(stored)
+            intact_copies_by_hash.setdefault(name_hash(stored), []).append(stored)
         else:
             corrupt.append((stored, quarantine(stored, store_root)))
     missing = orphans = ()
     if file_hashes is not None:
         wanted = set(file_hashes)
-        missing = tuple(sorted(wanted - intact.keys()))
-        orphans = tuple(sorted(p for h in intact.keys() - wanted for p in intact[h]))
+        missing = tuple(sorted(wanted - intact_copies_by_hash.keys()))
+        orphans = tuple(
+            sorted(
+                copy
+                for file_hash in intact_copies_by_hash.keys() - wanted
+                for copy in intact_copies_by_hash[file_hash]
+            )
+        )
     return StoreReport(
         corrupt=tuple(corrupt),
         stray_temps=tuple(stray_temps),
@@ -119,7 +106,12 @@ def verify_store(
         orphans=orphans,
         unknown=tuple(sorted(unknown)),
         duplicates=tuple(
-            sorted(p for ps in intact.values() if len(ps) > 1 for p in ps)
+            sorted(
+                copy
+                for copies in intact_copies_by_hash.values()
+                if len(copies) > 1
+                for copy in copies
+            )
         ),
     )
 
