@@ -20,6 +20,18 @@ _Avoid_: cluster, batch, sequence
 Where a **Project** keeps each **Item** once, under the hash of its content. Each **Project** has its own.
 _Avoid_: frame store, file store, cache
 
+**Quarantine**:
+The part of an **Item Store** where a stored copy goes once its content no longer matches its hash. A copy in quarantine is kept for inspection, never used, and never overwritten.
+_Avoid_: bad folder, trash, corrupt store
+
+**Orphan**:
+An **Item** in an **Item Store** that none of the **Manifests** being checked names. It may still belong to another **Dataset Variant**, so it is reported, never deleted.
+_Avoid_: unused file, garbage, dangling Item
+
+**Stray temp**:
+A partly written file left in an **Item Store** by a write that never finished. It was never an **Item** and is safe to delete.
+_Avoid_: partial Item, temp Item, leftover
+
 **Record**:
 One **Item**'s entry in a **Manifest**: its content hash and what is known about it, including its **Group**.
 _Avoid_: row, entry, sample
