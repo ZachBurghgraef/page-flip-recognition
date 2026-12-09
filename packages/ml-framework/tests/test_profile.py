@@ -4,6 +4,8 @@ Every expected value here is worked out by hand from the synthetic Manifest the
 test builds, never computed by the code under test.
 """
 
+from fractions import Fraction
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -11,6 +13,10 @@ import pytest
 from ml_framework.profile import (
     DatasetProfile,
     ManifestShapeError,
+    ProfilePolicy,
+    SetName,
+    SplitStrategy,
+    StrategyFallback,
     Unit,
     profile_dataset,
 )
@@ -91,7 +97,9 @@ def test_the_imbalance_tolerance_is_configurable() -> None:
     """At 20% the two-class band is 40-60%, so 56% no longer counts."""
     manifest = _one_group_per_item({"a": 56, "b": 44}, "training")
 
-    profile = profile_dataset(manifest, unit=Unit.ITEM, imbalance_tolerance=0.2)
+    profile = profile_dataset(
+        manifest, unit=Unit.ITEM, policy=ProfilePolicy(imbalance_tolerance=0.2)
+    )
 
     assert profile.imbalanced is False
 
@@ -170,10 +178,67 @@ def test_a_grouped_split_clears_the_leakage_flag() -> None:
     assert profile.leaking_groups == []
 
 
+# The Project chooses its Split Strategies; these are #5's three. Cross-validation
+# takes a 20% Test set, then five folds over the rest, so each fold's Validation
+# part is 16% (4/25) and its Training part 64% (16/25).
+SEVENTY_TEN_TWENTY = SplitStrategy(
+    name="70/10/20",
+    shares={
+        SetName.TRAINING: Fraction(7, 10),
+        SetName.VALIDATION: Fraction(1, 10),
+        SetName.TEST: Fraction(2, 10),
+    },
+)
+SIXTY_TWENTY_TWENTY = SplitStrategy(
+    name="60/20/20",
+    shares={
+        SetName.TRAINING: Fraction(6, 10),
+        SetName.VALIDATION: Fraction(2, 10),
+        SetName.TEST: Fraction(2, 10),
+    },
+)
+CROSS_VALIDATION = SplitStrategy.cross_validation(
+    "cross-validation", test=Fraction(1, 5), folds=5
+)
+POLICY = ProfilePolicy(
+    split_strategies=(SEVENTY_TEN_TWENTY, SIXTY_TWENTY_TWENTY, CROSS_VALIDATION),
+    fallback=StrategyFallback(preferred="70/10/20", fallback="60/20/20"),
+)
+
+
+def test_cross_validation_shares_are_the_test_set_then_folds_over_the_rest() -> None:
+    """20% Test, five folds over 80%: Validation 80/5 = 16%, Training 64%."""
+    assert CROSS_VALIDATION.shares == {
+        SetName.TRAINING: Fraction(16, 25),
+        SetName.VALIDATION: Fraction(4, 25),
+        SetName.TEST: Fraction(1, 5),
+    }
+
+
+def test_a_split_strategys_shares_must_add_up_to_one() -> None:
+    """70 + 10 + 10 leaves 10% of the examples in no set."""
+    with pytest.raises(ValueError, match="add up to 9/10, not 1"):
+        SplitStrategy(
+            name="70/10/10",
+            shares={
+                SetName.TRAINING: Fraction(7, 10),
+                SetName.VALIDATION: Fraction(1, 10),
+                SetName.TEST: Fraction(1, 10),
+            },
+        )
+
+
+def test_a_fallback_must_name_strategies_in_the_policy() -> None:
+    """A fallback to an unjudged strategy could never be reported."""
+    with pytest.raises(ValueError, match="80/20"):
+        ProfilePolicy(
+            split_strategies=(SEVENTY_TEN_TWENTY,),
+            fallback=StrategyFallback(preferred="70/10/20", fallback="80/20"),
+        )
+
+
 # Viability is worked from expected counts: floor(share of the set x examples of
-# the label), against 30 per label per set. Cross-validation takes a 20% Test
-# set, then five folds over the rest, so each fold's Validation part is 16% and
-# its Training part 64%.
+# the label), against 30 per label per set.
 @pytest.mark.parametrize(
     ("label_counts", "viable"),
     [
@@ -196,7 +261,7 @@ def test_a_split_strategy_is_viable_when_every_label_reaches_30_in_every_set(
     """Each Split Strategy is reported; none is chosen."""
     manifest = _one_group_per_item(label_counts, "training")
 
-    profile = profile_dataset(manifest, unit=Unit.ITEM)
+    profile = profile_dataset(manifest, unit=Unit.ITEM, policy=POLICY)
 
     assert {
         strategy: profile.split_viability[strategy].viable
@@ -218,36 +283,67 @@ def test_viability_is_counted_in_the_unit() -> None:
         }
     )
 
-    assert profile_dataset(manifest, unit=Unit.ITEM).split_viability["70/10/20"].viable
-    assert (
-        not profile_dataset(manifest, unit=Unit.GROUP)
-        .split_viability["70/10/20"]
-        .viable
-    )
+    by_item = profile_dataset(manifest, unit=Unit.ITEM, policy=POLICY)
+    by_group = profile_dataset(manifest, unit=Unit.GROUP, policy=POLICY)
+
+    assert by_item.split_viability["70/10/20"].viable
+    assert not by_group.split_viability["70/10/20"].viable
 
 
 def test_the_minimum_examples_per_set_is_configurable() -> None:
     """At 24, 150 per label make cross-validation viable (Validation 24)."""
     manifest = _one_group_per_item({"a": 150, "b": 150}, "training")
+    policy = POLICY.model_copy(update={"min_examples_per_set": 24})
 
-    profile = profile_dataset(manifest, unit=Unit.ITEM, min_examples_per_set=24)
+    profile = profile_dataset(manifest, unit=Unit.ITEM, policy=policy)
 
     assert profile.split_viability["cross-validation"].viable
 
 
+def test_the_project_chooses_the_proportions() -> None:
+    """An 80/20 Split with no Validation set: 150 per label give Test 30."""
+    eighty_twenty = SplitStrategy(
+        name="80/20",
+        shares={SetName.TRAINING: Fraction(4, 5), SetName.TEST: Fraction(1, 5)},
+    )
+    manifest = _one_group_per_item({"a": 150, "b": 150}, "training")
+
+    profile = profile_dataset(
+        manifest,
+        unit=Unit.ITEM,
+        policy=ProfilePolicy(split_strategies=(eighty_twenty,)),
+    )
+
+    assert profile.split_viability["80/20"].viable
+    assert profile.split_viability["80/20"].expected_examples_per_set == {
+        "training": {"a": 120, "b": 120},
+        "test": {"a": 30, "b": 30},
+    }
+
+
 @pytest.mark.parametrize(
-    ("per_label", "flagged"),
+    ("per_label", "needed"),
     [(299, True), (150, True), (300, False), (149, False)],
 )
-def test_60_20_20_viable_but_70_10_20_not_is_flagged(
-    per_label: int, *, flagged: bool
+def test_needing_the_fallback_strategy_is_flagged(
+    per_label: int, *, needed: bool
 ) -> None:
-    """Flagged only when 60/20/20 is viable and 70/10/20 isn't."""
+    """Flagged only when 60/20/20 (the fallback) is viable and 70/10/20 isn't."""
     manifest = _one_group_per_item({"a": per_label, "b": per_label}, "training")
+
+    profile = profile_dataset(manifest, unit=Unit.ITEM, policy=POLICY)
+
+    assert profile.needs_fallback_strategy is needed
+
+
+def test_without_a_fallback_the_flag_is_absent() -> None:
+    """No comparison asked for, so None rather than False."""
+    manifest = _one_group_per_item({"a": 299, "b": 299}, "training")
 
     profile = profile_dataset(manifest, unit=Unit.ITEM)
 
-    assert profile.viable_at_60_20_20_not_70_10_20 is flagged
+    assert profile.split_viability == {}
+    assert profile.needs_fallback_strategy is None
 
 
 def test_embeddings_give_the_effective_sample_size_and_diversity() -> None:
@@ -305,8 +401,8 @@ def test_non_string_labels_are_keyed_by_their_text_everywhere() -> None:
 
 
 def test_the_profile_round_trips_through_json() -> None:
-    """The profile is stored with its variant as JSON and reads back unchanged."""
-    profile = profile_dataset(_manifest(LEAKING), unit=Unit.GROUP)
+    """The profile, policy included, is stored as JSON and reads back unchanged."""
+    profile = profile_dataset(_manifest(LEAKING), unit=Unit.GROUP, policy=POLICY)
 
     assert DatasetProfile.model_validate_json(profile.model_dump_json()) == profile
 
