@@ -1,10 +1,10 @@
-"""Run the TestNet Study: tune TestingNet on the provider's Split."""
+"""Run the BaselineCNN Study: tune BaselineCNN on the provider's Split."""
 
 import logging
 
 from ml_framework.training.optimize import run_optimization
 
-from page_flip_recognition.architectures.test_net import TestingNet
+from page_flip_recognition.architectures.baseline_cnn import BaselineCNN
 from page_flip_recognition.data_loaders.training_helpers import (
     ARCHITECTURE_INPUT,
     PageFlipDataModule,
@@ -14,8 +14,8 @@ from page_flip_recognition.paths import OUTPUTS
 logging.basicConfig(level=logging.INFO)
 
 run_config = {
-    "experiment_name": "TestNet_Early_Stop",
-    "study_name": "TestNetv1_Study",
+    "experiment_name": "BaselineCNN_Early_Stop",
+    "study_name": "BaselineCNNv1_Study",
     "tracking_uri": f"sqlite:///{OUTPUTS / 'mlflow.db'}",
     "optuna_storage": f"sqlite:///{OUTPUTS / 'optuna.db'}",
     "checkpoint_dir": str(OUTPUTS / "checkpoints"),
@@ -26,7 +26,7 @@ run_config = {
     "n_trials": 25,
 }
 
-model = TestingNet
+model = BaselineCNN
 
 data_module = PageFlipDataModule
 
