@@ -2,11 +2,15 @@
 
 import json
 import pathlib
+import pickle
 
 import albumentations as A
 import numpy as np
 import pytest
+import torch
+from torch.utils.data import DataLoader
 
+from ml_framework.datasets import LazyImageDataset
 from ml_framework.pipelines import (
     Channels,
     DataPipeline,
@@ -161,3 +165,46 @@ def test_a_shape_with_a_plain_channel_count_is_the_same_shape() -> None:
     assert ImageShape(height=8, width=8, channels=1) == ImageShape(  # type: ignore[arg-type]
         height=8, width=8, channels=Channels.GRAYSCALE
     )
+
+
+def _mirroring_pipeline() -> DataPipeline:
+    mirror = albumentations_stage(
+        A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=1.0
+    )
+    return DataPipeline(
+        [image_source(), grayscale(), resize(height=24, width=40), mirror, normalize()]
+    )
+
+
+def test_a_built_pipeline_survives_pickling_and_gives_the_same_tensors(
+    tmp_path: pathlib.Path,
+) -> None:
+    """DataLoader workers get the pipeline by pickle, so a copy must run the same."""
+    [item] = write_noise_images(tmp_path, ["item.jpg"], size=(83, 61))
+    built = _mirroring_pipeline().build()
+
+    copied = pickle.loads(pickle.dumps(built))  # noqa: S301 (our own bytes)
+
+    assert copied.output_shape == built.output_shape
+    assert torch.equal(copied.training(item), built.training(item))
+    assert torch.equal(copied.evaluation(item), built.evaluation(item))
+
+
+@pytest.mark.parametrize("context", ["spawn", "forkserver"])
+def test_workers_started_without_fork_load_batches_of_the_output_shape(
+    tmp_path: pathlib.Path, context: str
+) -> None:
+    """Spawn and forkserver workers (no fork) run both variants on noise Items."""
+    items = write_noise_images(tmp_path, [f"{i}.jpg" for i in range(4)], size=(50, 30))
+    built = _mirroring_pipeline().build()
+
+    for variant in (built.training, built.evaluation):
+        loader = DataLoader(
+            LazyImageDataset(items, [0, 1, 0, 1], pipeline=variant),
+            batch_size=2,
+            num_workers=2,
+            multiprocessing_context=context,
+        )
+        shapes = [tuple(images.shape) for images, _ in loader]
+
+        assert shapes == [(2, 1, 24, 40), (2, 1, 24, 40)]

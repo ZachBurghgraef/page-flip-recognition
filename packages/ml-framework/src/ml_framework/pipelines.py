@@ -86,6 +86,10 @@ def _decode_rgb(path: pathlib.Path) -> np.ndarray:
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
+def _blank_rgb() -> np.ndarray:
+    return np.zeros((32, 32, 3), dtype=np.uint8)
+
+
 def image_source() -> PipelineStage:
     """Return the SOURCE that reads an image Item from its path as an RGB array."""
     return PipelineStage(
@@ -94,8 +98,22 @@ def image_source() -> PipelineStage:
         kind=StageKind.SOURCE,
         params={},
         run=_decode_rgb,
-        example=lambda: np.zeros((32, 32, 3), dtype=np.uint8),
+        example=_blank_rgb,
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class _RunTransform:
+    """Run one Albumentations transform on an image array.
+
+    A module-level class, not a closure, so stages pickle into DataLoader
+    workers however they are started (spawn, forkserver or fork).
+    """
+
+    transform: A.BasicTransform
+
+    def __call__(self, image: np.ndarray) -> np.ndarray:
+        return self.transform(image=image)["image"]
 
 
 def albumentations_stage(
@@ -119,8 +137,8 @@ def albumentations_stage(
         version=version,
         kind=kind,
         params=params,
-        run=lambda image: built(image=image)["image"],
-        run_always=lambda image: always(image=image)["image"],
+        run=_RunTransform(built),
+        run_always=_RunTransform(always),
     )
 
 
