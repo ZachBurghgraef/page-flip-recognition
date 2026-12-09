@@ -210,13 +210,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    try:
-        file_hashes = (
-            None if args.manifest is None else _read_file_hashes(args.manifest)
-        )
-        report = verify_store(args.store_root, file_hashes)
-    except (FileNotFoundError, ValueError) as error:
-        parser.error(str(error))
+    # Only the command line's own mistakes are usage errors; anything that goes
+    # wrong during the scrub itself is raised as it is.
+    if not args.store_root.is_dir():
+        parser.error(f"No Item Store at {args.store_root}")
+    file_hashes = None
+    if args.manifest is not None:
+        try:
+            file_hashes = _read_file_hashes(args.manifest)
+        except ValueError as error:
+            parser.error(str(error))
+        except OSError as error:
+            parser.error(f"cannot read {args.manifest}: {error.strerror or error}")
+    report = verify_store(args.store_root, file_hashes)
 
     sys.stdout.writelines(
         f"{label}: {show(finding)}\n"

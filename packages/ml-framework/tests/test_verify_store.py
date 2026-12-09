@@ -4,6 +4,7 @@ Through `verify_store` and through `python -m ml_framework.verify_store`, which
 CI or a pre-finalize step gates on.
 """
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -468,3 +469,47 @@ def test_a_linked_shard_is_explained_in_the_output(
         f"unknown (kept): {shard} (a link to a folder; the store must be plain "
         "folders: move the whole store and link its root instead)"
     ) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["folder", "unreadable"])
+def test_a_manifest_that_cannot_be_read_is_a_usage_error(
+    store_root: pathlib.Path,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """A folder or an unreadable file given as the Manifest gets a clear message."""
+    manifest = tmp_path / "manifest.csv"
+    if kind == "folder":
+        manifest.mkdir()
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root can read a mode-000 file")
+        manifest.write_text(f"file_hash\n{ITEM_ONE}\n")
+        manifest.chmod(0o000)
+
+    with pytest.raises(SystemExit) as exited:
+        main([str(store_root), "--manifest", str(manifest)])
+
+    assert exited.value.code == USAGE_ERROR
+    assert f"cannot read {manifest}" in capsys.readouterr().err
+
+
+def test_a_file_vanishing_during_the_scrub_is_not_a_usage_error(
+    store_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the command line's own mistakes are usage errors.
+
+    A file that vanishes mid-scrub means another writer is running, which the
+    store doesn't support: the error is raised as it is, not hidden as exit 2.
+    The scrub is replaced here by one that meets such a file.
+    """
+
+    def a_file_vanishes(*_args: object) -> None:
+        """Fail the way the scrub would if a file vanished under it."""
+        raise FileNotFoundError(2, "No such file or directory", "vanished.jpg")
+
+    monkeypatch.setattr("ml_framework.verify_store.verify_store", a_file_vanishes)
+
+    with pytest.raises(FileNotFoundError, match=r"vanished\.jpg"):
+        main([str(store_root)])
