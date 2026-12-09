@@ -347,17 +347,20 @@ def test_without_a_fallback_the_flag_is_absent() -> None:
 
 
 def test_embeddings_give_the_effective_sample_size_and_diversity() -> None:
-    """Two Groups of two identical Items, the Groups orthogonal.
+    """Three Groups of two identical Items, at e1, e2 and e3.
 
-    ICC is 1, so the effective size is the number of Groups, 2. The cosine
-    kernel over n = 4 has eigenvalues 1/2 and 1/2, so the Vendi score is 2.
+    ICC is 1, so the effective size is the number of Groups, 3. Centred, the
+    Groups sit 120 degrees apart, so the Vendi score is 2 (worked in
+    test_diversity.py: centring costs one dimension).
     """
-    manifest = _manifest({("a", "g", "training"): 2, ("b", "h", "test"): 2})
-    embeddings = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])
+    manifest = _manifest(
+        {("a", "g", "training"): 2, ("b", "h", "test"): 2, ("a", "k", "test"): 2}
+    )
+    embeddings = np.repeat(np.eye(3), 2, axis=0)
 
     profile = profile_dataset(manifest, unit=Unit.ITEM, embeddings=embeddings)
 
-    assert profile.effective_sample_size == pytest.approx(2.0)
+    assert profile.effective_sample_size == pytest.approx(3.0)
     assert profile.intraclass_correlation == pytest.approx(1.0)
     assert profile.diversity == pytest.approx(2.0)
 

@@ -61,24 +61,52 @@ def test_a_negative_icc_estimate_is_taken_as_zero() -> None:
     )
 
 
+# The Vendi score is taken on mean-centred embeddings: subtract the mean, then
+# L2-normalise, then the cosine kernel. Non-negative features (such as a ResNet's)
+# otherwise make every pair look alike and squash the score.
+
+
 def test_identical_items_have_a_vendi_score_of_one() -> None:
-    """Every Item points the same way, whatever its length: one effective Item."""
+    """No spread at all: one effective Item."""
+    assert vendi_score(np.ones((4, 3))) == pytest.approx(1.0)
+
+
+def test_items_along_one_line_have_a_vendi_score_of_one() -> None:
+    """Centred, they point one way or its opposite: the kernel has rank one."""
     embeddings = np.array([[1.0, 2.0], [2.0, 4.0], [0.5, 1.0], [1.0, 2.0]])
 
     assert vendi_score(embeddings) == pytest.approx(1.0)
 
 
-def test_orthogonal_items_have_a_vendi_score_of_their_number() -> None:
-    """Three mutually orthogonal Items: three effective Items."""
-    assert vendi_score(np.eye(3)) == pytest.approx(3.0)
+def test_a_worked_centred_vendi_score() -> None:
+    """e1, -e1, e2, -e2 are already centred.
 
-
-def test_a_worked_two_item_vendi_score() -> None:
-    """Cosine similarity 0.6: K/2 has eigenvalues 0.8 and 0.2.
-
-    exp(-(0.8 ln 0.8 + 0.2 ln 0.2)) = exp(0.178515 + 0.321888) = exp(0.500402)
-    = 1.64938.
+    Cosines: 1 with itself, -1 with its opposite, 0 across axes. K has
+    eigenvalues 2, 2, 0, 0, so K / 4 has 1/2 and 1/2: exp(ln 2) = 2.
     """
-    embeddings = np.array([[1.0, 0.0], [0.6, 0.8]])
+    embeddings = np.array([[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]])
 
-    assert vendi_score(embeddings) == pytest.approx(1.64938, abs=1e-5)
+    assert vendi_score(embeddings) == pytest.approx(2.0)
+
+
+def test_centring_undoes_a_shared_positive_offset() -> None:
+    """Three clusters e_i + (1, 1, 1), two Items each.
+
+    Uncentred, every cross-cluster cosine is 5/6, and K / 6 has eigenvalues
+    8/9, 1/18, 1/18: a score of exp(0.42584) = 1.53. Centred, the clusters sit
+    at e_i - (1/3, 1/3, 1/3), 120 degrees apart (cosine -1/2), so K has
+    eigenvalues 3, 3 (and zeros) over n = 6: 1/2 and 1/2, a score of 2.
+    Centring costs one dimension: three orthogonal directions count as two.
+    """
+    offset_clusters = np.eye(3) + 1.0
+    embeddings = np.repeat(offset_clusters, 2, axis=0)
+
+    assert vendi_score(embeddings) == pytest.approx(2.0)
+
+
+def test_an_item_at_the_mean_is_refused() -> None:
+    """Centred, it is all zeros and has no direction."""
+    embeddings = np.array([[0.0, 0.0], [1.0, 0.0], [-1.0, 0.0]])
+
+    with pytest.raises(ValueError, match="mean"):
+        vendi_score(embeddings)

@@ -67,16 +67,22 @@ def vendi_score(embeddings: np.ndarray) -> float:
     """Return the Vendi score: the effective number of distinct Items.
 
     The exponential of the Shannon entropy of the eigenvalues of K / n, where K
-    is the cosine-similarity matrix. It is 1 when every Item points the same
-    way and n when all are orthogonal. The eigenvalues are taken from the
-    d x d matrix X^T X / n, which shares K / n's non-zero ones.
+    is the cosine-similarity matrix of the mean-centred embeddings. Centring
+    first keeps features that are all non-negative (such as a ResNet's) from
+    making every pair look alike and squashing the score. It is 1 when there
+    is no spread, or all spread is along one line; centring costs one
+    dimension, so n orthogonal directions count as n - 1. The eigenvalues are
+    taken from the d x d matrix X^T X / n, which shares K / n's non-zero ones.
     """
     items = np.asarray(embeddings, dtype=float)
-    lengths = np.linalg.norm(items, axis=1, keepdims=True)
+    centred = items - items.mean(axis=0)
+    lengths = np.linalg.norm(centred, axis=1, keepdims=True)
+    if np.all(lengths == 0):
+        return 1.0
     if np.any(lengths == 0):
-        msg = "An all-zero embedding has no direction"
+        msg = "An embedding at the mean has no direction once centred"
         raise ValueError(msg)
-    unit_items = items / lengths
+    unit_items = centred / lengths
     eigenvalues = np.linalg.eigvalsh(unit_items.T @ unit_items / len(items))
     eigenvalues = eigenvalues[eigenvalues > 0]
     return float(np.exp(-(eigenvalues * np.log(eigenvalues)).sum()))
