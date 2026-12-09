@@ -7,3 +7,6 @@ __pycache__/
 *.py[cod]
 
 *.local.md
+
+# Agent worktrees (Claude Code creates one per background agent)
+.claude/worktrees/
