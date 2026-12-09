@@ -3,8 +3,6 @@
 import pathlib
 from collections.abc import Callable, Iterable
 
-import cv2
-import numpy as np
 import torch
 from torch.utils.data import Dataset
 
@@ -16,9 +14,13 @@ class LazyImageDataset(Dataset):
         self,
         image_paths: Iterable[pathlib.Path],
         labels: Iterable[int],
-        pipeline: Callable[..., dict] | None = None,
+        pipeline: Callable[[pathlib.Path], torch.Tensor],
     ) -> None:
-        """Store Item paths and labels, and the Data Pipeline that prepares each."""
+        """Store Item paths and labels, and the built Data Pipeline variant to run.
+
+        `pipeline` is a BuiltPipeline's `training` or `evaluation`: its Source
+        stage reads the Item, so this dataset never decodes anything itself.
+        """
         self.image_paths = list(image_paths)
         self.labels = list(labels)
         self.pipeline = pipeline
@@ -27,22 +29,7 @@ class LazyImageDataset(Dataset):
         """Return the number of Items."""
         return len(self.image_paths)
 
-    def __getitem__(self, index: int) -> tuple[np.ndarray | torch.Tensor, torch.Tensor]:
-        """Read one Item as RGB, run the Data Pipeline, and return it with its label."""
-        # lazy load when indexed
-        img_path = self.image_paths[index]
-
-        # Albumentations expects RGB/BGR NumPy arrays while cv2 reads as BGR
-        image = cv2.imread(str(img_path))
-        if image is None:
-            msg = f"Failed to load image at: {img_path}"
-            raise FileNotFoundError(msg)
-
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-
-        label = self.labels[index]
-
-        if self.pipeline:
-            augmented = self.pipeline(image=image)
-            image = augmented["image"]
-        return image, torch.tensor(label, dtype=torch.long)
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the Data Pipeline on one Item's path and return it with its label."""
+        image = self.pipeline(self.image_paths[index])
+        return image, torch.tensor(self.labels[index], dtype=torch.long)
