@@ -71,7 +71,7 @@ def quarantine(stored: pathlib.Path, store_root: pathlib.Path) -> pathlib.Path:
     """
     folder = store_root / QUARANTINE
     folder.mkdir(exist_ok=True)
-    is_folder = stored.is_dir() and not stored.is_symlink()
+    is_folder = _is_real_folder(stored)
     destination = _claim_name(folder, stored.name, is_folder=is_folder)
     try:
         stored.replace(destination)
@@ -109,25 +109,27 @@ class StoreEntry(NamedTuple):
     """One thing found in an Item Store by `iter_store`."""
 
     path: pathlib.Path
-    # The shard folder (`<two hex digits>`) it sits in, or None if it sits
-    # directly under the store root.
+    # The shard folder (`<two hex digits>`) holding it, if it is a regular file
+    # in one, so possibly an Item; None for anything else.
     shard: str | None
 
 
 def iter_store(store_root: pathlib.Path) -> Iterator[StoreEntry]:
     """Yield everything in an Item Store except its quarantine, in path order.
 
-    The contents of each shard folder are yielded with that shard; anything
-    else directly under the root, including a folder that isn't a shard and a
-    link named like one, is yielded with no shard and not looked into.
+    Each regular file in a shard folder is yielded with that shard. Anything
+    else, such as a folder or link inside a shard, or anything directly under
+    the root (including a link named like a shard), is yielded with no shard
+    and not looked into.
     """
     for entry in sorted(store_root.iterdir()):
         if entry.name == QUARANTINE:
             continue
-        is_folder = entry.is_dir() and not entry.is_symlink()
-        if is_folder and SHARD_NAME.fullmatch(entry.name) is not None:
+        if _is_real_folder(entry) and SHARD_NAME.fullmatch(entry.name) is not None:
             for stored in sorted(entry.iterdir()):
-                yield StoreEntry(stored, entry.name)
+                yield StoreEntry(
+                    stored, entry.name if _is_regular_file(stored) else None
+                )
         else:
             yield StoreEntry(entry, None)
 
@@ -141,14 +143,19 @@ def name_hash(stored: pathlib.Path) -> str | None:
     return None if named is None else named["hash"]
 
 
-def content_matches_name(stored: pathlib.Path) -> bool:
-    """Return whether the file's sha256 is its name without the suffix."""
-    return hashlib.sha256(stored.read_bytes()).hexdigest() == name_hash(stored)
+def content_hash(stored: pathlib.Path) -> str:
+    """Return the sha256 of a stored file's content, as a hex string."""
+    return hashlib.sha256(stored.read_bytes()).hexdigest()
 
 
-def is_regular_file(path: pathlib.Path) -> bool:
+def _is_regular_file(path: pathlib.Path) -> bool:
     """Return whether `path` is a regular file itself, not a link to one."""
     return path.is_file() and not path.is_symlink()
+
+
+def _is_real_folder(path: pathlib.Path) -> bool:
+    """Return whether `path` is a folder itself, not a link to one."""
+    return path.is_dir() and not path.is_symlink()
 
 
 def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
@@ -165,7 +172,7 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     data = path.read_bytes()
     file_hash = hashlib.sha256(data).hexdigest()
     target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
-    if is_regular_file(target) and content_matches_name(target):
+    if _is_regular_file(target) and content_hash(target) == file_hash:
         if stat.S_IMODE(target.stat().st_mode) != STORED_ITEM_MODE:
             target.chmod(STORED_ITEM_MODE)
         return file_hash

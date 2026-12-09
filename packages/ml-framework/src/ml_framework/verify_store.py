@@ -18,12 +18,12 @@ import dataclasses
 import pathlib
 import stat
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, NamedTuple
 
 from ml_framework.item_store import (
     PARTIAL_SUFFIX,
-    content_matches_name,
-    is_regular_file,
+    content_hash,
     iter_store,
     name_hash,
     quarantine,
@@ -33,17 +33,24 @@ from ml_framework.item_store import (
 ANY_WRITE = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 
 
+class Quarantined(NamedTuple):
+    """A corrupt stored file: where it was found and where it was moved to."""
+
+    found: pathlib.Path
+    moved: pathlib.Path
+
+
 @dataclasses.dataclass(frozen=True)
 class StoreReport:
     """What `verify_store` found, each field sorted.
 
-    - `corrupt`: (where found, where quarantined) for each stored file whose
-      content didn't match its name.
+    - `corrupt`: each stored file whose content didn't match its name, with
+      where it was found and where it was quarantined.
     - `stray_temps`: leftover `.partial` files, now deleted.
     - `missing`: hashes asked for with no intact stored Item.
     - `orphans`: every stored copy of a hash none asked for; reported only.
     - `unknown`: anything else in the store, such as a file not named like an
-      Item or a file directly under the root; reported only.
+      Item, a link, or a file directly under the root; reported only.
     - `duplicates`: every copy of a hash stored under more than one name (the
       same content from `x.jpg` and `y.JPG`); reported only.
     - `writable`: intact Items anyone may write to, as in a store written before
@@ -55,7 +62,7 @@ class StoreReport:
     Only `corrupt` and `missing` make the store not `ok`.
     """
 
-    corrupt: tuple[tuple[pathlib.Path, pathlib.Path], ...]
+    corrupt: tuple[Quarantined, ...]
     stray_temps: tuple[pathlib.Path, ...]
     missing: tuple[str, ...]
     orphans: tuple[pathlib.Path, ...]
@@ -68,6 +75,19 @@ class StoreReport:
     def ok(self) -> bool:
         """Whether every stored Item is intact and none asked for is missing."""
         return not self.corrupt and not self.missing
+
+
+@dataclasses.dataclass
+class _Scrub:
+    """What one pass over the store found, before comparing it with any hashes."""
+
+    corrupt: list[Quarantined] = dataclasses.field(default_factory=list)
+    stray_temps: list[pathlib.Path] = dataclasses.field(default_factory=list)
+    unknown: list[pathlib.Path] = dataclasses.field(default_factory=list)
+    misplaced: list[pathlib.Path] = dataclasses.field(default_factory=list)
+    intact_copies_by_hash: dict[str, list[pathlib.Path]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 def verify_store(
@@ -86,60 +106,82 @@ def verify_store(
     if not store_root.is_dir():
         msg = f"No Item Store at {store_root}"
         raise FileNotFoundError(msg)
-    corrupt = []
-    stray_temps = []
-    unknown = []
-    misplaced = []
-    intact_copies_by_hash = {}
-    for stored, shard in iter_store(store_root):
-        if shard is None or not is_regular_file(stored):
-            unknown.append(stored)
-        elif stored.name.endswith(PARTIAL_SUFFIX):
-            stored.unlink()
-            stray_temps.append(stored)
-        elif name_hash(stored) is None:
-            unknown.append(stored)
-        elif name_hash(stored)[:2] != shard:
-            misplaced.append(stored)
-        elif content_matches_name(stored):
-            intact_copies_by_hash.setdefault(name_hash(stored), []).append(stored)
-        else:
-            corrupt.append((stored, quarantine(stored, store_root)))
-    missing = orphans = ()
-    if file_hashes is not None:
-        wanted = set(file_hashes)
-        missing = tuple(sorted(wanted - intact_copies_by_hash.keys()))
-        orphans = tuple(
-            sorted(
-                copy
-                for file_hash in intact_copies_by_hash.keys() - wanted
-                for copy in intact_copies_by_hash[file_hash]
-            )
-        )
+    scrub = _scrub(store_root)
+    intact = scrub.intact_copies_by_hash
+    missing, orphans = _compare(intact, file_hashes)
+    every_intact_copy = [copy for copies in intact.values() for copy in copies]
     return StoreReport(
-        corrupt=tuple(corrupt),
-        stray_temps=tuple(stray_temps),
+        corrupt=tuple(sorted(scrub.corrupt)),
+        stray_temps=tuple(sorted(scrub.stray_temps)),
         missing=missing,
         orphans=orphans,
-        unknown=tuple(sorted(unknown)),
+        unknown=tuple(sorted(scrub.unknown)),
         duplicates=tuple(
             sorted(
-                copy
-                for copies in intact_copies_by_hash.values()
-                if len(copies) > 1
-                for copy in copies
+                copy for copies in intact.values() if len(copies) > 1 for copy in copies
             )
         ),
-        misplaced=tuple(misplaced),
         writable=tuple(
-            sorted(
-                copy
-                for copies in intact_copies_by_hash.values()
-                for copy in copies
-                if copy.stat().st_mode & ANY_WRITE
-            )
+            sorted(c for c in every_intact_copy if c.stat().st_mode & ANY_WRITE)
         ),
+        misplaced=tuple(sorted(scrub.misplaced)),
     )
+
+
+def _scrub(store_root: pathlib.Path) -> _Scrub:
+    """Sort every entry in the store, quarantining corrupt Items and deleting temps."""
+    scrub = _Scrub()
+    for stored, shard in iter_store(store_root):
+        file_hash = name_hash(stored)
+        if shard is None:
+            scrub.unknown.append(stored)
+        elif stored.name.endswith(PARTIAL_SUFFIX):
+            stored.unlink()
+            scrub.stray_temps.append(stored)
+        elif file_hash is None:
+            scrub.unknown.append(stored)
+        elif file_hash[:2] != shard:
+            scrub.misplaced.append(stored)
+        elif content_hash(stored) == file_hash:
+            scrub.intact_copies_by_hash.setdefault(file_hash, []).append(stored)
+        else:
+            scrub.corrupt.append(Quarantined(stored, quarantine(stored, store_root)))
+    return scrub
+
+
+def _compare(
+    intact_copies_by_hash: dict[str, list[pathlib.Path]],
+    file_hashes: Iterable[str] | None,
+) -> tuple[tuple[str, ...], tuple[pathlib.Path, ...]]:
+    """Return the hashes asked for with no intact copy, and the copies none names.
+
+    With no hashes asked for, both are empty.
+    """
+    if file_hashes is None:
+        return (), ()
+    wanted = set(file_hashes)
+    missing = tuple(sorted(wanted - intact_copies_by_hash.keys()))
+    orphans = tuple(
+        sorted(
+            copy
+            for file_hash in intact_copies_by_hash.keys() - wanted
+            for copy in intact_copies_by_hash[file_hash]
+        )
+    )
+    return missing, orphans
+
+
+# One output line per finding: the report field, its label, and how to show it.
+_OUTPUT: tuple[tuple[str, str, Callable[[Any], str]], ...] = (
+    ("corrupt", "corrupt", lambda q: f"{q.found} -> {q.moved}"),
+    ("stray_temps", "stray temp (deleted)", str),
+    ("missing", "missing", str),
+    ("orphans", "orphan (kept)", str),
+    ("unknown", "unknown (kept)", str),
+    ("duplicates", "duplicate (kept)", str),
+    ("writable", "writable (re-ingest fixes)", str),
+    ("misplaced", "misplaced (kept)", str),
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -164,15 +206,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (FileNotFoundError, ValueError) as error:
         parser.error(str(error))
 
-    lines = [f"corrupt: {found} -> {moved}" for found, moved in report.corrupt]
-    lines += [f"stray temp (deleted): {path}" for path in report.stray_temps]
-    lines += [f"missing: {file_hash}" for file_hash in report.missing]
-    lines += [f"orphan (kept): {path}" for path in report.orphans]
-    lines += [f"unknown (kept): {path}" for path in report.unknown]
-    lines += [f"duplicate (kept): {path}" for path in report.duplicates]
-    lines += [f"writable (re-ingest fixes): {path}" for path in report.writable]
-    lines += [f"misplaced (kept): {path}" for path in report.misplaced]
-    sys.stdout.writelines(f"{line}\n" for line in lines)
+    sys.stdout.writelines(
+        f"{label}: {show(finding)}\n"
+        for field, label, show in _OUTPUT
+        for finding in getattr(report, field)
+    )
     return 0 if report.ok else 1
 
 
