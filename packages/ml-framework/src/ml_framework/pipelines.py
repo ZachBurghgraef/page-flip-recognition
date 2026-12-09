@@ -224,8 +224,28 @@ class DataPipeline:
     """An ordered list of Pipeline Stages that turns an Item into a model input."""
 
     def __init__(self, stages: Sequence[PipelineStage]) -> None:
-        """Keep the stages in order; the first must be the only SOURCE."""
+        """Keep the stages in order; the first must be the only SOURCE.
+
+        Raise ValueError naming the problem if the list breaks that rule.
+        """
         self.stages = tuple(stages)
+        if not self.stages:
+            msg = "A Data Pipeline with no stages can't read an Item: add a SOURCE"
+            raise ValueError(msg)
+        first, *rest = self.stages
+        if first.kind != StageKind.SOURCE:
+            msg = (
+                f"The first stage {first.name!r} is {first.kind}, "
+                "but a Data Pipeline must start with its SOURCE"
+            )
+            raise ValueError(msg)
+        extra = [stage for stage in rest if stage.kind == StageKind.SOURCE]
+        if extra:
+            msg = (
+                f"A second SOURCE {extra[0].name!r} follows the first; "
+                "a Data Pipeline reads each Item with exactly one SOURCE"
+            )
+            raise ValueError(msg)
 
     def description(self) -> dict[str, list[dict[str, object]]]:
         """Return every stage's name, version, kind and params, in order, as JSON."""

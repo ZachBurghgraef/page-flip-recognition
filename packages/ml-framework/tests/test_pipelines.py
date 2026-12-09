@@ -208,3 +208,20 @@ def test_workers_started_without_fork_load_batches_of_the_output_shape(
         shapes = [tuple(images.shape) for images, _ in loader]
 
         assert shapes == [(2, 1, 24, 40), (2, 1, 24, 40)]
+
+
+@pytest.mark.parametrize(
+    ("stages", "problem"),
+    [
+        ([], "no stages"),
+        ([resize(height=8, width=8), normalize()], "first stage 'resize'"),
+        ([image_source(), image_source()], "second SOURCE 'image_source'"),
+    ],
+    ids=["empty", "source not first", "two sources"],
+)
+def test_a_stage_list_without_exactly_one_leading_source_is_refused(
+    stages: list, problem: str
+) -> None:
+    """The list is checked when the pipeline is declared, and the error says why."""
+    with pytest.raises(ValueError, match=problem):
+        DataPipeline(stages)
