@@ -46,6 +46,8 @@ class StoreReport:
     - `writable`: intact Items anyone may write to, as in a store written before
       Items were read-only; reported only, and made read-only by `store_item`
       the next time each is stored.
+    - `misplaced`: files named like an Item but in another hash's shard, where
+      nothing looks for them; not hashed, kept, and not counted as stored.
 
     Only `corrupt` and `missing` make the store not `ok`.
     """
@@ -57,6 +59,7 @@ class StoreReport:
     unknown: tuple[pathlib.Path, ...]
     duplicates: tuple[pathlib.Path, ...]
     writable: tuple[pathlib.Path, ...]
+    misplaced: tuple[pathlib.Path, ...]
 
     @property
     def ok(self) -> bool:
@@ -83,6 +86,7 @@ def verify_store(
     corrupt = []
     stray_temps = []
     unknown = []
+    misplaced = []
     intact_copies_by_hash = {}
     for stored, shard in iter_store(store_root):
         if shard is None or not stored.is_file():
@@ -92,6 +96,8 @@ def verify_store(
             stray_temps.append(stored)
         elif name_hash(stored) is None:
             unknown.append(stored)
+        elif name_hash(stored)[:2] != shard:
+            misplaced.append(stored)
         elif content_matches_name(stored):
             intact_copies_by_hash.setdefault(name_hash(stored), []).append(stored)
         else:
@@ -121,6 +127,7 @@ def verify_store(
                 for copy in copies
             )
         ),
+        misplaced=tuple(misplaced),
         writable=tuple(
             sorted(
                 copy
@@ -156,6 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     lines += [f"unknown (kept): {path}" for path in report.unknown]
     lines += [f"duplicate (kept): {path}" for path in report.duplicates]
     lines += [f"writable (re-ingest fixes): {path}" for path in report.writable]
+    lines += [f"misplaced (kept): {path}" for path in report.misplaced]
     sys.stdout.writelines(f"{line}\n" for line in lines)
     return 0 if report.ok else 1
 

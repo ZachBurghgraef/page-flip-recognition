@@ -53,6 +53,7 @@ def test_a_clean_store_reports_nothing(store_root: pathlib.Path) -> None:
         unknown=(),
         duplicates=(),
         writable=(),
+        misplaced=(),
     )
     assert report.ok
     assert snapshot_files(store_root) == before
@@ -131,6 +132,7 @@ def test_a_store_with_one_of_each_problem_reports_each_once(
         unknown=(),
         duplicates=(),
         writable=(),
+        misplaced=(),
     )
 
 
@@ -233,6 +235,26 @@ def test_a_writable_item_is_reported_but_passes(store_root: pathlib.Path) -> Non
     assert report.writable == (stored,)
     assert report.corrupt == ()
     assert report.ok
+
+
+def test_an_item_in_the_wrong_shard_is_misplaced_not_intact(
+    store_root: pathlib.Path,
+) -> None:
+    """An Item under a shard other than its hash's first two digits can't be found.
+
+    It is reported as misplaced, left where it is, and doesn't answer for its
+    hash, which is then missing.
+    """
+    misplaced = store_root / "ff" / f"{ITEM_ONE}.jpg"
+    misplaced.parent.mkdir()
+    stored_path(store_root, ITEM_ONE, ".jpg").replace(misplaced)
+
+    report = verify_store(store_root, [ITEM_ONE, ITEM_TWO])
+
+    assert report.misplaced == (misplaced,)
+    assert report.missing == (ITEM_ONE,)
+    assert report.corrupt == ()
+    assert misplaced.read_bytes() == b"item one"
 
 
 # The command line
@@ -343,3 +365,15 @@ def test_writable_items_are_printed_but_pass(
 
     assert main([str(store_root)]) == 0
     assert f"writable (re-ingest fixes): {stored}" in capsys.readouterr().out
+
+
+def test_misplaced_items_are_printed(
+    store_root: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A misplaced Item is named in the output; on its own it doesn't fail."""
+    misplaced = store_root / "ff" / f"{ITEM_ONE}.jpg"
+    misplaced.parent.mkdir()
+    stored_path(store_root, ITEM_ONE, ".jpg").replace(misplaced)
+
+    assert main([str(store_root)]) == 0
+    assert f"misplaced (kept): {misplaced}" in capsys.readouterr().out
