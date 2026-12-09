@@ -6,7 +6,13 @@ import stat
 import pytest
 
 from ml_framework.item_store import quarantine, store_item
-from ml_framework.testing import snapshot_files, stored_path, tamper
+from ml_framework.testing import (
+    quarantine_path,
+    quarantined_contents,
+    snapshot_files,
+    stored_path,
+    tamper,
+)
 
 # Expected values from `printf '<content>' | sha256sum`.
 ITEM_ONE = "1d79a1e5b5dea3c32539506612ed38557a4a855687c8e3c31a395efc9273a738"
@@ -87,10 +93,8 @@ def test_an_overwritten_item_is_quarantined_and_repaired(
 
     assert stored.read_bytes() == b"item one"
     assert stat.S_IMODE(stored.stat().st_mode) == READ_ONLY_FOR_ALL
-    quarantined = snapshot_files(store_root / "quarantine")
-    assert [content for content, _ in quarantined.values()] == [b"item 0ne"]
-    (quarantined_name,) = quarantined
-    assert str(store_root / "quarantine" / quarantined_name) in caplog.text
+    assert quarantined_contents(store_root) == [b"item 0ne"]
+    assert str(quarantine_path(store_root, f"{ITEM_ONE}.jpg")) in caplog.text
 
 
 def test_a_truncated_item_is_quarantined_and_repaired(
@@ -104,8 +108,7 @@ def test_a_truncated_item_is_quarantined_and_repaired(
     store_item(source / "a.jpg", store_root)
 
     assert stored.read_bytes() == b"item one"
-    quarantined = snapshot_files(store_root / "quarantine")
-    assert [content for content, _ in quarantined.values()] == [b"item"]
+    assert quarantined_contents(store_root) == [b"item"]
 
 
 def test_quarantine_keeps_every_bad_copy(
@@ -119,9 +122,7 @@ def test_quarantine_keeps_every_bad_copy(
     tamper(stored, b"second bad copy")
     store_item(source / "a.jpg", store_root)
 
-    quarantined = snapshot_files(store_root / "quarantine")
-    contents = sorted(content for content, _ in quarantined.values())
-    assert contents == [b"first bad copy", b"second bad copy"]
+    assert quarantined_contents(store_root) == [b"first bad copy", b"second bad copy"]
 
 
 def test_quarantine_never_replaces_a_name_already_taken(
@@ -135,13 +136,13 @@ def test_quarantine_never_replaces_a_name_already_taken(
     store_item(source / "a.jpg", store_root)
     stored = stored_path(store_root, ITEM_ONE, ".jpg")
     tamper(stored, b"item 0ne")
-    (store_root / "quarantine").mkdir()
-    taken = store_root / "quarantine" / f"{ITEM_ONE}.jpg"
+    taken = quarantine_path(store_root, f"{ITEM_ONE}.jpg")
+    taken.parent.mkdir()
     taken.symlink_to(store_root / "nowhere")
 
     moved = quarantine(stored, store_root)
 
-    assert moved == store_root / "quarantine" / f"{ITEM_ONE}.jpg.1"
+    assert moved == quarantine_path(store_root, f"{ITEM_ONE}.jpg.1")
     assert moved.read_bytes() == b"item 0ne"
     assert taken.is_symlink()
 

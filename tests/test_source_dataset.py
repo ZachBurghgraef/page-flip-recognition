@@ -14,7 +14,13 @@ import pathlib
 
 import pytest
 from ml_framework.manifest import manifest_hash
-from ml_framework.testing import snapshot_files, stored_path, tamper, write_noise_images
+from ml_framework.testing import (
+    quarantined_contents,
+    snapshot_files,
+    stored_path,
+    tamper,
+    write_noise_images,
+)
 
 from page_flip_recognition import paths
 from page_flip_recognition.source_dataset import (
@@ -125,8 +131,7 @@ def test_reingest_repairs_a_corrupted_frame(
 
     assert second.equals(first)
     assert stored.read_bytes() == FRAME_SOURCE.read_bytes()
-    quarantined = snapshot_files(store_root / "quarantine")
-    assert [content for content, _ in quarantined.values()] == [bad_bytes]
+    assert quarantined_contents(store_root) == [bad_bytes]
 
 
 def test_source_folder_is_never_modified(store_root: pathlib.Path) -> None:

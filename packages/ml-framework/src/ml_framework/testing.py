@@ -73,3 +73,19 @@ def tamper(path: pathlib.Path, content: bytes) -> None:
     """Overwrite a (possibly read-only) file in place with `content`."""
     path.chmod(0o600)
     path.write_bytes(content)
+
+
+def quarantine_path(root: pathlib.Path, name: str) -> pathlib.Path:
+    """Return where an Item Store at `root` keeps the quarantined file `name`.
+
+    Written out here, like `stored_path`, so tests check the layout.
+    """
+    return root / "quarantine" / name
+
+
+def quarantined_contents(root: pathlib.Path) -> list[bytes]:
+    """Return the content of every file in `root`'s quarantine, in file-name order."""
+    folder = quarantine_path(root, "")
+    if not folder.is_dir():
+        return []
+    return [path.read_bytes() for path in sorted(folder.iterdir()) if path.is_file()]

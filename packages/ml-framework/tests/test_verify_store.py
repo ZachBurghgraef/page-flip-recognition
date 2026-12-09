@@ -11,7 +11,13 @@ import sys
 import pytest
 
 from ml_framework.item_store import store_item
-from ml_framework.testing import snapshot_files, stored_path, tamper
+from ml_framework.testing import (
+    quarantine_path,
+    quarantined_contents,
+    snapshot_files,
+    stored_path,
+    tamper,
+)
 from ml_framework.verify_store import StoreReport, main, verify_store
 
 # Expected values from `printf '<content>' | sha256sum`.
@@ -56,13 +62,11 @@ def test_a_corrupt_item_is_reported_and_quarantined(store_root: pathlib.Path) ->
 
     report = verify_store(store_root)
 
-    quarantined = store_root / "quarantine" / f"{ITEM_ONE}.jpg"
+    quarantined = quarantine_path(store_root, f"{ITEM_ONE}.jpg")
     assert report.corrupt == ((stored, quarantined),)
     assert not report.ok
     assert not stored.exists()
-    assert snapshot_files(store_root / "quarantine").keys() == {
-        pathlib.Path(f"{ITEM_ONE}.jpg")
-    }
+    assert quarantined_contents(store_root) == [b"item 0ne"]
     assert quarantined.read_bytes() == b"item 0ne"
     assert verify_store(store_root).corrupt == ()
 
@@ -114,7 +118,7 @@ def test_a_store_with_one_of_each_problem_reports_each_once(
     report = verify_store(store_root, [ITEM_THREE])
 
     assert report == StoreReport(
-        corrupt=((corrupt, store_root / "quarantine" / f"{ITEM_ONE}.jpg"),),
+        corrupt=((corrupt, quarantine_path(store_root, f"{ITEM_ONE}.jpg")),),
         stray_temps=(stray,),
         missing=(ITEM_THREE,),
         orphans=(stored_path(store_root, ITEM_TWO, ".jpg"),),
@@ -178,10 +182,9 @@ def test_a_folder_inside_a_shard_is_unknown_and_the_scrub_goes_on(
 
     report = verify_store(store_root)
 
-    quarantine = store_root / "quarantine"
     assert report.corrupt == (
-        (first, quarantine / f"{ITEM_ONE}.jpg"),
-        (second, quarantine / f"{ITEM_TWO}.jpg"),
+        (first, quarantine_path(store_root, f"{ITEM_ONE}.jpg")),
+        (second, quarantine_path(store_root, f"{ITEM_TWO}.jpg")),
     )
     assert report.unknown == (folder,)
     assert folder.is_dir()
@@ -226,7 +229,7 @@ def test_a_corrupt_item_exits_non_zero_and_is_named(
     tamper(stored, b"item 0ne")
 
     assert main([str(store_root)]) != 0
-    quarantined = store_root / "quarantine" / f"{ITEM_ONE}.jpg"
+    quarantined = quarantine_path(store_root, f"{ITEM_ONE}.jpg")
     assert f"corrupt: {stored} -> {quarantined}" in capsys.readouterr().out
 
 
