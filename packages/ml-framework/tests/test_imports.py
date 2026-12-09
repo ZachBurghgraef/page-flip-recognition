@@ -1,7 +1,7 @@
 """Import every ml_framework module, so a module that fails to import fails CI.
 
 The modules are found by walking the package, so a new or renamed module gets a
-case with no edit here. (The page-flip Project has its own copy for its package;
+case with no edit here. (A Project keeps its own copy for its own package;
 this one stays with the ML Framework when it moves to its own repo.)
 """
 

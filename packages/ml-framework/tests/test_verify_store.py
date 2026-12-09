@@ -414,7 +414,7 @@ def test_a_csv_without_file_hash_is_a_usage_error(
 ) -> None:
     """A clear message, not a traceback; still a non-zero exit."""
     manifest = tmp_path / "manifest.csv"
-    manifest.write_text("original_path,label\nitem_0.jpg,Flip\n")
+    manifest.write_text("original_path,label\nitem_0.jpg,a\n")
 
     with pytest.raises(SystemExit) as exited:
         main([str(store_root), "--manifest", str(manifest)])
