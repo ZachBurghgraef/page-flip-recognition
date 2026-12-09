@@ -78,6 +78,18 @@ _Avoid_: transform, processing pipeline
 One independently versioned step of a **Data Pipeline**, which can be swapped or tuned without touching the other stages.
 _Avoid_: transform, step, helper
 
+**Source**:
+The **Pipeline Stage** that reads one **Item** from storage. Every **Data Pipeline** has exactly one, and it comes first.
+_Avoid_: loader, reader
+
+**Preprocessing**:
+A fixed **Pipeline Stage** that runs in every variant of a **Data Pipeline** and may change the shape of its input.
+_Avoid_: transform, prep
+
+**Augmentation**:
+A random **Pipeline Stage** that runs only when fitting weights and never changes the shape of its input.
+_Avoid_: transform, distortion
+
 ## Modeling
 
 **Project**:
