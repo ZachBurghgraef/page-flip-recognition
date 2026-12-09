@@ -149,7 +149,7 @@ def test_quarantine_never_replaces_a_name_already_taken(
 def test_quarantining_a_file_that_is_gone_raises_and_claims_no_name(
     store_root: pathlib.Path,
 ) -> None:
-    """If another process moved the bad copy first, nothing is left behind."""
+    """Quarantining a file that is not there fails, and leaves no claimed name."""
     gone = stored_path(store_root, ITEM_ONE, ".jpg")
     gone.parent.mkdir(parents=True)
 
@@ -157,33 +157,6 @@ def test_quarantining_a_file_that_is_gone_raises_and_claims_no_name(
         quarantine(gone, store_root)
 
     assert snapshot_files(store_root) == {}
-
-
-def test_a_bad_copy_moved_away_by_another_writer_is_still_repaired(
-    source: pathlib.Path, store_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Another process quarantining the bad copy first doesn't stop the repair.
-
-    The other process is simulated: it takes the bad copy just before this one
-    tries to.
-    """
-    store_item(source / "a.jpg", store_root)
-    stored = stored_path(store_root, ITEM_ONE, ".jpg")
-    tamper(stored, b"item 0ne")
-    elsewhere = store_root.parent / "other-writer.jpg"
-
-    def other_writer_got_there_first(
-        bad: pathlib.Path, _store_root: pathlib.Path
-    ) -> pathlib.Path:
-        bad.replace(elsewhere)
-        raise FileNotFoundError(bad)
-
-    monkeypatch.setattr(
-        "ml_framework.item_store.quarantine", other_writer_got_there_first
-    )
-
-    assert store_item(source / "a.jpg", store_root) == ITEM_ONE
-    assert stored.read_bytes() == b"item one"
 
 
 def test_storing_never_changes_the_source(

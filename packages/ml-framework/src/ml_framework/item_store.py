@@ -7,9 +7,8 @@ its name is moved to `<root>/quarantine/` and written afresh from the source.
 See docs/research/item-store-integrity.md.
 
 One writer at a time is assumed: run one ingest, or one `verify_store`, per
-store at once. Overlapping runs lose no data (a quarantine name is claimed
-exclusively, and a bad copy another run already moved is let go), but a
-`verify_store` can delete the `.partial` an ingest is still writing.
+store at once. Overlapping runs are not supported; for one, a `verify_store`
+deletes any `.partial` an ingest is still writing.
 """
 
 import hashlib
@@ -65,7 +64,7 @@ def quarantine(stored: pathlib.Path, store_root: pathlib.Path) -> pathlib.Path:
     Nothing already in quarantine is overwritten: each name is claimed by
     creating it exclusively, and a name already taken moves on to the next
     number (`<name>.1`, `<name>.2`, ...). Raise `FileNotFoundError`, claiming no
-    name, if `stored` is gone, for example because another run moved it first.
+    name, if `stored` is gone.
     """
     folder = store_root / QUARANTINE
     folder.mkdir(exist_ok=True)
@@ -105,33 +104,13 @@ def content_matches_name(stored: pathlib.Path) -> bool:
     return hashlib.sha256(stored.read_bytes()).hexdigest() == name_hash(stored)
 
 
-def _quarantine_for_repair(
-    target: pathlib.Path, store_root: pathlib.Path, source: pathlib.Path
-) -> None:
-    """Quarantine a bad stored copy and warn where it went, before it is rewritten.
-
-    If another run moved it first, there is nothing left to quarantine.
-    """
-    try:
-        quarantined = quarantine(target, store_root)
-    except FileNotFoundError:
-        return
-    logger.warning(
-        "Stored Item %s did not match its hash; moved it to %s and rewrote it from %s",
-        target,
-        quarantined,
-        source,
-    )
-
-
 def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     """Copy one Item into the store unless an intact copy is already there.
 
     The bytes stored are the bytes hashed, read once. A stored copy that is
     already there is re-hashed; if it no longer matches its name it is
     quarantined, a warning names where it went, and it is written afresh from
-    `path`. If another run moved the bad copy first, it is written afresh all
-    the same. Return the sha256 of `path`'s content.
+    `path`. Return the sha256 of `path`'s content.
     """
     data = path.read_bytes()
     file_hash = hashlib.sha256(data).hexdigest()
@@ -139,7 +118,14 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     if target.exists():
         if content_matches_name(target):
             return file_hash
-        _quarantine_for_repair(target, store_root, path)
+        quarantined = quarantine(target, store_root)
+        logger.warning(
+            "Stored Item %s did not match its hash; moved it to %s and rewrote it "
+            "from %s",
+            target,
+            quarantined,
+            path,
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
     _write_durably(target, data)
     return file_hash

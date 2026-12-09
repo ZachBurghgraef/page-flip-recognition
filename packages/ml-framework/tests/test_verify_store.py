@@ -210,33 +210,6 @@ def test_an_item_stored_under_two_suffixes_reports_every_copy(
     assert report.ok
 
 
-def test_a_corrupt_item_moved_away_by_another_writer_is_not_reported(
-    store_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """If another process quarantines a corrupt Item first, the scrub goes on.
-
-    The other process is simulated: it takes the file just before this one
-    tries to. What's left is the other, intact Item.
-    """
-    stored = stored_path(store_root, ITEM_ONE, ".jpg")
-    tamper(stored, b"item 0ne")
-
-    def other_writer_got_there_first(
-        bad: pathlib.Path, _store_root: pathlib.Path
-    ) -> pathlib.Path:
-        bad.unlink()
-        raise FileNotFoundError(bad)
-
-    monkeypatch.setattr(
-        "ml_framework.verify_store.quarantine", other_writer_got_there_first
-    )
-
-    report = verify_store(store_root, [ITEM_TWO])
-
-    assert report.corrupt == ()
-    assert report.ok
-
-
 # The command line
 
 
