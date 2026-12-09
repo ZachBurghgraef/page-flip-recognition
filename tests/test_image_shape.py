@@ -5,15 +5,12 @@ import pathlib
 import pytest
 import torch
 from ml_framework.pipelines import Channels, ImageShape
+from ml_framework.testing import write_noise_images
 
 from page_flip_recognition.architectures.baseline_cnn import BaselineCNN
 from page_flip_recognition.data_loaders.training_helpers import (
     ARCHITECTURE_INPUT,
     BUILT_PIPELINE,
-)
-
-FRAME = pathlib.Path(__file__).parent / (
-    "fixtures/source_dataset/training/flip/0001_000000001.jpg"
 )
 
 
@@ -30,10 +27,11 @@ def test_page_flips_pipeline_outputs_one_grey_512_by_512_channel() -> None:
     ids=["training", "evaluation"],
 )
 def test_baseline_cnn_accepts_what_page_flips_pipelines_output(
-    pipeline: object,
+    pipeline: object, tmp_path: pathlib.Path
 ) -> None:
     """One Frame through either pipeline gives one Flip logit, with no shape error."""
-    tensor = pipeline(FRAME)  # type: ignore[operator]
+    [frame] = write_noise_images(tmp_path, ["frame.jpg"], size=(160, 90))
+    tensor = pipeline(frame)  # type: ignore[operator]
     model = BaselineCNN(**ARCHITECTURE_INPUT).eval()
 
     with torch.no_grad():
