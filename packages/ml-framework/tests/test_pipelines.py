@@ -233,3 +233,28 @@ def test_a_pipeline_whose_output_size_follows_the_item_size_is_refused() -> None
 
     with pytest.raises(ValueError, match="does not fix its output size"):
         pipeline.build()
+
+
+def _brighten(image: np.ndarray, **_: object) -> np.ndarray:
+    return image
+
+
+@pytest.mark.parametrize(
+    ("declare", "param"),
+    [
+        (
+            lambda: albumentations_stage(
+                A.Lambda, kind=StageKind.PREPROCESSING, version=1, image=_brighten
+            ),
+            "image",
+        ),
+        (lambda: resize(height=np.int64(24), width=40), "height"),
+    ],
+    ids=["function param", "numpy int param"],
+)
+def test_a_stage_whose_params_are_not_json_is_refused_when_declared(
+    declare: object, param: str
+) -> None:
+    """The hash and description need JSON params, so the error comes up front."""
+    with pytest.raises(TypeError, match=f"{param!r}.*JSON"):
+        declare()  # type: ignore[operator]

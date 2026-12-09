@@ -103,6 +103,14 @@ def image_source() -> PipelineStage:
     )
 
 
+def _require_json(key: str, value: object) -> None:
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError) as error:
+        msg = f"Stage param {key!r} = {value!r} is not JSON: {error}"
+        raise TypeError(msg) from error
+
+
 @dataclasses.dataclass(frozen=True)
 class _RunTransform:
     """Run one Albumentations transform on an image array.
@@ -128,8 +136,11 @@ def albumentations_stage(
     """Return a stage that runs one Albumentations transform built from `params`.
 
     The same `params` build the transform and describe the stage, so what runs
-    and what is recorded cannot drift apart.
+    and what is recorded cannot drift apart. Raise TypeError if any param is not
+    JSON, since the pipeline's description and hash are.
     """
+    for key, value in params.items():
+        _require_json(key, value)
     built = transform(**params)
     always = copy.deepcopy(built)
     always.p = 1.0
