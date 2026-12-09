@@ -46,7 +46,13 @@ def test_a_clean_store_reports_nothing(store_root: pathlib.Path) -> None:
     report = verify_store(store_root)
 
     assert report == StoreReport(
-        corrupt=(), stray_temps=(), missing=(), orphans=(), unknown=(), duplicates=()
+        corrupt=(),
+        stray_temps=(),
+        missing=(),
+        orphans=(),
+        unknown=(),
+        duplicates=(),
+        writable=(),
     )
     assert report.ok
     assert snapshot_files(store_root) == before
@@ -124,6 +130,7 @@ def test_a_store_with_one_of_each_problem_reports_each_once(
         orphans=(stored_path(store_root, ITEM_TWO, ".jpg"),),
         unknown=(),
         duplicates=(),
+        writable=(),
     )
 
 
@@ -210,6 +217,21 @@ def test_an_item_stored_under_two_suffixes_reports_every_copy(
     )
     assert report.duplicates == copies
     assert report.orphans == copies
+    assert report.ok
+
+
+def test_a_writable_item_is_reported_but_passes(store_root: pathlib.Path) -> None:
+    """An intact Item that isn't read-only (an older store) is named, not failed.
+
+    `store_item` makes it read-only the next time it is stored.
+    """
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    stored.chmod(0o644)
+
+    report = verify_store(store_root)
+
+    assert report.writable == (stored,)
+    assert report.corrupt == ()
     assert report.ok
 
 
@@ -310,3 +332,14 @@ def test_duplicates_are_printed_but_pass(
     out = capsys.readouterr().out
     for suffix in (".JPG", ".jpg"):
         assert f"duplicate (kept): {stored_path(store_root, ITEM_ONE, suffix)}" in out
+
+
+def test_writable_items_are_printed_but_pass(
+    store_root: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A writable Item is named in the output, and the check passes."""
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    stored.chmod(0o644)
+
+    assert main([str(store_root)]) == 0
+    assert f"writable (re-ingest fixes): {stored}" in capsys.readouterr().out

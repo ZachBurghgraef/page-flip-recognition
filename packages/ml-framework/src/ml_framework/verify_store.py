@@ -14,6 +14,7 @@ import argparse
 import csv
 import dataclasses
 import pathlib
+import stat
 import sys
 from collections.abc import Iterable, Sequence
 
@@ -24,6 +25,9 @@ from ml_framework.item_store import (
     name_hash,
     quarantine,
 )
+
+# -w--w--w-: any of these bits means a stored Item could be edited in place.
+ANY_WRITE = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 
 
 @dataclasses.dataclass(frozen=True)
@@ -39,6 +43,9 @@ class StoreReport:
       Item or a file directly under the root; reported only.
     - `duplicates`: every copy of a hash stored under more than one name (the
       same content from `x.jpg` and `y.JPG`); reported only.
+    - `writable`: intact Items anyone may write to, as in a store written before
+      Items were read-only; reported only, and made read-only by `store_item`
+      the next time each is stored.
 
     Only `corrupt` and `missing` make the store not `ok`.
     """
@@ -49,6 +56,7 @@ class StoreReport:
     orphans: tuple[pathlib.Path, ...]
     unknown: tuple[pathlib.Path, ...]
     duplicates: tuple[pathlib.Path, ...]
+    writable: tuple[pathlib.Path, ...]
 
     @property
     def ok(self) -> bool:
@@ -113,6 +121,14 @@ def verify_store(
                 for copy in copies
             )
         ),
+        writable=tuple(
+            sorted(
+                copy
+                for copies in intact_copies_by_hash.values()
+                for copy in copies
+                if copy.stat().st_mode & ANY_WRITE
+            )
+        ),
     )
 
 
@@ -139,6 +155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     lines += [f"orphan (kept): {path}" for path in report.orphans]
     lines += [f"unknown (kept): {path}" for path in report.unknown]
     lines += [f"duplicate (kept): {path}" for path in report.duplicates]
+    lines += [f"writable (re-ingest fixes): {path}" for path in report.writable]
     sys.stdout.writelines(f"{line}\n" for line in lines)
     return 0 if report.ok else 1
 

@@ -81,6 +81,21 @@ def test_stored_items_are_read_only(
     assert stat.S_IMODE(stored.stat().st_mode) == READ_ONLY_FOR_ALL
 
 
+def test_storing_again_makes_an_intact_writable_item_read_only(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """An Item stored before Items were read-only is fixed in place, not rewritten."""
+    store_item(source / "a.jpg", store_root)
+    stored = stored_path(store_root, ITEM_ONE, ".jpg")
+    stored.chmod(0o644)
+    before = snapshot_files(store_root)
+
+    store_item(source / "a.jpg", store_root)
+
+    assert stat.S_IMODE(stored.stat().st_mode) == READ_ONLY_FOR_ALL
+    assert snapshot_files(store_root) == before
+
+
 def test_an_overwritten_item_is_quarantined_and_repaired(
     source: pathlib.Path, store_root: pathlib.Path, caplog: pytest.LogCaptureFixture
 ) -> None:

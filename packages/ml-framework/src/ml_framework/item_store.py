@@ -16,6 +16,7 @@ import logging
 import os
 import pathlib
 import re
+import stat
 import tempfile
 from collections.abc import Iterator
 from typing import NamedTuple
@@ -136,15 +137,19 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
     """Copy one Item into the store unless an intact copy is already there.
 
     The bytes stored are the bytes hashed, read once. A stored copy that is
-    already there is re-hashed; if it no longer matches its name it is
-    quarantined, a warning names where it went, and it is written afresh from
-    `path`. Return the sha256 of `path`'s content.
+    already there is re-hashed. If intact, it is left as is, except that it is
+    made read-only if it isn't (as in a store written before Items were). If it
+    no longer matches its name, it is quarantined, a warning names where it
+    went, and it is written afresh from `path`. Return the sha256 of `path`'s
+    content.
     """
     data = path.read_bytes()
     file_hash = hashlib.sha256(data).hexdigest()
     target = store_root / file_hash[:2] / f"{file_hash}{path.suffix}"
     if target.exists():
         if content_matches_name(target):
+            if stat.S_IMODE(target.stat().st_mode) != STORED_ITEM_MODE:
+                target.chmod(STORED_ITEM_MODE)
             return file_hash
         quarantined = quarantine(target, store_root)
         logger.warning(
