@@ -4,10 +4,10 @@ import pathlib
 
 import pytest
 import torch
+from ml_framework.architectures.baseline_cnn import BaselineCNN
 from ml_framework.pipelines import Channels, ImageShape
 from ml_framework.testing import write_noise_images
 
-from page_flip_recognition.architectures.baseline_cnn import BaselineCNN
 from page_flip_recognition.data_loaders.training_helpers import (
     ARCHITECTURE_INPUT,
     BUILT_PIPELINE,

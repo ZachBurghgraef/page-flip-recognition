@@ -2,9 +2,9 @@
 
 import logging
 
+from ml_framework.architectures.baseline_cnn import BaselineCNN
 from ml_framework.training.optimize import run_optimization
 
-from page_flip_recognition.architectures.baseline_cnn import BaselineCNN
 from page_flip_recognition.data_loaders.training_helpers import (
     ARCHITECTURE_INPUT,
     PageFlipDataModule,

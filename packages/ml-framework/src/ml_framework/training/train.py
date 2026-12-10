@@ -6,18 +6,21 @@ import lightning as L
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import MLFlowLogger
 
+from ml_framework.architectures import Architecture
+
 
 def train_model(
     config: dict[str, Any],
     data_module: type[L.LightningDataModule],
-    model: type[L.LightningModule],
+    model: type[Architecture],
     run_name: str | None = None,
 ) -> tuple[float, str, str | None]:
     """Train with early stopping on val_loss, logging to MLflow.
 
-    Checkpoints go under `config["checkpoint_dir"]`, a folder the Project
-    chooses. Return the best val_loss, the path of its checkpoint, and the MLflow
-    run id.
+    `config` holds `input_shape`, the Data Pipeline's output shape, along with
+    the hyperparameters. Checkpoints go under `config["checkpoint_dir"]`, a
+    folder the Project chooses. Return the best val_loss, the path of its
+    checkpoint, and the MLflow run id.
     """
     logger = MLFlowLogger(
         experiment_name=config["experiment_name"],
@@ -52,7 +55,8 @@ def train_model(
 
     data_module = data_module(**config)
 
-    model = model(**config)
+    # The config also holds data and trainer settings; the Architecture takes its own.
+    model = model.from_config(config)
 
     trainer.fit(model, datamodule=data_module)
 

@@ -6,45 +6,22 @@ from typing import Any
 import lightning as L
 import optuna
 
+from ml_framework.architectures import Architecture
 from ml_framework.training.train import train_model
 
 
 def build_objective(
     base_config: dict[str, Any],
     data_module: type[L.LightningDataModule],
-    model: type[L.LightningModule],
+    model: type[Architecture],
 ) -> Callable[[optuna.Trial], float]:
-    """Return an objective that trains one Trial and returns its best val_loss."""
+    """Return an objective that trains one Trial and returns its best val_loss.
+
+    Each Trial draws its hyperparameters from the Architecture's Search Space.
+    """
 
     def objective(trial: optuna.Trial) -> float:
-        config = {
-            **base_config,
-            "learning_rate": trial.suggest_float(
-                "learning_rate",
-                1e-5,
-                1e-2,
-                log=True,
-            ),
-            "weight_decay": trial.suggest_float(
-                "weight_decay",
-                1e-8,
-                1e-2,
-                log=True,
-            ),
-            "hidden_size": trial.suggest_categorical(
-                "hidden_size",
-                [32, 64, 128, 256],
-            ),
-            "batch_size": trial.suggest_categorical(
-                "batch_size",
-                [16, 32, 64],
-            ),
-            "dropout_rate": trial.suggest_float(
-                "dropout_rate",
-                0.2,
-                0.6,
-            ),
-        }
+        config = {**base_config, **model.search_space.suggest(trial)}
 
         score, checkpoint_path, mlflow_run_id = train_model(
             config=config,

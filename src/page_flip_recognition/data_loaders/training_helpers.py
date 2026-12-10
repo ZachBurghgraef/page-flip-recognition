@@ -39,9 +39,9 @@ DATA_PIPELINE = DataPipeline(
 )
 BUILT_PIPELINE = DATA_PIPELINE.build()
 IMAGE_SHAPE = BUILT_PIPELINE.output_shape
-# The Architecture's constructor arguments, taken from the computed IMAGE_SHAPE.
-# A plain int, so the hyperparameters saved in a checkpoint stay plain values.
-ARCHITECTURE_INPUT = {"in_channels": int(IMAGE_SHAPE.channels)}
+# What every Architecture is built from: the Data Pipeline's computed output
+# shape. The Architecture saves it as plain values in its checkpoint.
+ARCHITECTURE_INPUT = {"input_shape": IMAGE_SHAPE}
 
 
 class PageFlipDataModule(L.LightningDataModule):
