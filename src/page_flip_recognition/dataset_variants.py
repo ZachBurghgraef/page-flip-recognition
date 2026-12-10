@@ -1,7 +1,8 @@
 """Build and finalize page-flip's first three Dataset Variants (ADR 0002, #6).
 
     uv run python -m page_flip_recognition.dataset_variants SOURCE_ROOT \
-        [--item-store-root DIR] [--project-store-root DIR] [--untrained-weights]
+        [--item-store-root DIR] [--project-store-root DIR] [--untrained-weights] \
+        [--dry-run]
 
 All three use the same Frames, from the Source Dataset at SOURCE_ROOT (the
 repo's is `data/raw/images`):
@@ -9,14 +10,16 @@ repo's is `data/raw/images`):
 1. `frame-holdout-testing`: Frame unit, Holdout = Wave `testing`, opted in as a
    leaking Split, so the leak of the provider's split can be measured.
 2. `frame-grouped`: Frame unit, the default Split grouped by Recording.
-3. `recording-grouped`: Recording unit, the default Split.
+3. `recording-grouped`: Recording unit, the default Split, opted in to a Split
+   Strategy the Dataset Profile marks not viable (none is, in Recordings).
 
 The Split Strategies and seed are page-flip's choices, made here by a person
 (nothing is picked automatically). Each variant is finalized into the Project
 store (`paths.PROJECT_STORE_ROOT` by default): its Manifest under `variants/`
 and a run in MLflow's `datasets` experiment. Running again finalizes nothing
 twice: an unchanged variant returns its existing run. The command prints each
-variant's run ID and flags.
+variant's run ID and flags. `--dry-run` only drafts them and prints their
+flags, so a person can check them before anything is finalized.
 
 `--untrained-weights` embeds with untrained weights instead of the pretrained
 download, for smoke runs; the diversity measures then mean nothing.
@@ -30,10 +33,9 @@ from collections.abc import Callable, Sequence
 
 import numpy as np
 from ml_framework.embeddings import embed_images
-from ml_framework.profile import SplitStrategy, Unit
+from ml_framework.profile import Unit
 from ml_framework.project_store import ProjectStore
-from ml_framework.variants import DatasetVariant, draft_variant
-from pydantic import BaseModel, ConfigDict
+from ml_framework.variants import DatasetVariant, VariantSpec
 
 from page_flip_recognition import paths
 from page_flip_recognition.dataset_profile import PROFILE_POLICY
@@ -45,35 +47,31 @@ SEED = 0
 _STRATEGIES = {strategy.name: strategy for strategy in PROFILE_POLICY.split_strategies}
 
 
-class VariantRecipe(BaseModel):
-    """How page-flip draws one Dataset Variant from its Source Dataset."""
-
-    model_config = ConfigDict(frozen=True)
-
-    name: str
-    unit: Unit
-    strategy: SplitStrategy
-    holdout: tuple[str, ...] | None = None
-    allow_leaking: bool = False
-
-
 # 70/10/20 is viable in Frames. With a Holdout the Test set is the Wave, and
 # only 70/10's ratio applies: Validation is one eighth of the `training` Wave.
 # In Recordings no Strategy is viable (#5); 60/20/20 gives the Validation and
 # Test sets the most Not-flip Recordings (about 10 each).
 VARIANTS = (
-    VariantRecipe(
+    VariantSpec(
         name="frame-holdout-testing",
         unit=Unit.ITEM,
         strategy=_STRATEGIES["70/10/20"],
+        seed=SEED,
         holdout=("testing",),
         allow_leaking=True,
     ),
-    VariantRecipe(
-        name="frame-grouped", unit=Unit.ITEM, strategy=_STRATEGIES["70/10/20"]
+    VariantSpec(
+        name="frame-grouped",
+        unit=Unit.ITEM,
+        strategy=_STRATEGIES["70/10/20"],
+        seed=SEED,
     ),
-    VariantRecipe(
-        name="recording-grouped", unit=Unit.GROUP, strategy=_STRATEGIES["60/20/20"]
+    VariantSpec(
+        name="recording-grouped",
+        unit=Unit.GROUP,
+        strategy=_STRATEGIES["60/20/20"],
+        seed=SEED,
+        allow_unviable_strategy=True,
     ),
 )
 
@@ -83,9 +81,9 @@ def draft_variants(
     item_store_root: pathlib.Path,
     *,
     embed: Callable[[Sequence[pathlib.Path]], np.ndarray] | None = embed_images,
-    recipes: Sequence[VariantRecipe] = VARIANTS,
+    specs: Sequence[VariantSpec] = VARIANTS,
 ) -> list[DatasetVariant]:
-    """Ingest the Source Dataset and draft one Dataset Variant per recipe.
+    """Ingest the Source Dataset and draft one Dataset Variant per spec.
 
     Every Frame is stored in the Item Store at `item_store_root`. `embed`
     gives the profiles' effective sample size and diversity; None skips them.
@@ -97,18 +95,8 @@ def draft_variants(
         else embed([source_root / path for path in manifest["original_path"]])
     )
     return [
-        draft_variant(
-            manifest,
-            name=recipe.name,
-            unit=recipe.unit,
-            strategy=recipe.strategy,
-            seed=SEED,
-            holdout=recipe.holdout,
-            allow_leaking=recipe.allow_leaking,
-            policy=PROFILE_POLICY,
-            embeddings=embeddings,
-        )
-        for recipe in recipes
+        DatasetVariant(manifest, spec, policy=PROFILE_POLICY, embeddings=embeddings)
+        for spec in specs
     ]
 
 
@@ -118,12 +106,10 @@ def build_variants(
     store: ProjectStore,
     *,
     embed: Callable[[Sequence[pathlib.Path]], np.ndarray] | None = embed_images,
-    recipes: Sequence[VariantRecipe] = VARIANTS,
+    specs: Sequence[VariantSpec] = VARIANTS,
 ) -> list[DatasetVariant]:
-    """Draft every recipe's Dataset Variant and finalize it into `store`."""
-    variants = draft_variants(
-        source_root, item_store_root, embed=embed, recipes=recipes
-    )
+    """Draft every spec's Dataset Variant and finalize it into `store`."""
+    variants = draft_variants(source_root, item_store_root, embed=embed, specs=specs)
     for variant in variants:
         variant.finalize(store, item_store_root)
     return variants
@@ -140,6 +126,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--project-store-root", type=pathlib.Path, default=paths.PROJECT_STORE_ROOT
     )
     parser.add_argument("--untrained-weights", action="store_true")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="draft and print flags only"
+    )
     args = parser.parse_args(argv)
 
     embed = (
@@ -147,15 +136,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.untrained_weights
         else embed_images
     )
-    variants = build_variants(
-        args.source_root,
-        args.item_store_root,
-        ProjectStore(args.project_store_root),
-        embed=embed,
-    )
+    if args.dry_run:
+        variants = draft_variants(args.source_root, args.item_store_root, embed=embed)
+    else:
+        variants = build_variants(
+            args.source_root,
+            args.item_store_root,
+            ProjectStore(args.project_store_root),
+            embed=embed,
+        )
     for variant in variants:
         flags = ", ".join(f"{key}={value}" for key, value in variant.flags.items())
-        sys.stdout.write(f"{variant.spec.name}: run {variant.run_id} ({flags})\n")
+        status = "draft" if variant.run_id is None else f"run {variant.run_id}"
+        sys.stdout.write(f"{variant.spec.name}: {status} ({flags})\n")
 
 
 if __name__ == "__main__":
