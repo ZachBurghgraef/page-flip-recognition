@@ -15,7 +15,7 @@ import hashlib
 import json
 import pathlib
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Self
 
 import mlflow.artifacts
@@ -25,7 +25,13 @@ import pandas as pd
 import torch
 from mlflow import MlflowClient
 from mlflow.entities import Dataset, DatasetInput, InputTag
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from ml_framework.datasets import LazyImageDataset
 from ml_framework.item_store import find_item, write_durably
@@ -40,7 +46,7 @@ from ml_framework.profile import (
 )
 from ml_framework.project_store import ProjectStore
 from ml_framework.splits import draw_split
-from ml_framework.validation_plan import missing_sets, recommendation
+from ml_framework.validation_plan import recommendation, split_problems
 
 DATASETS_EXPERIMENT = "datasets"
 RUN_TYPE = "dataset"
@@ -50,6 +56,8 @@ DIGEST_LENGTH = 36
 MANIFEST_ARTIFACT = "manifest.csv"
 PROFILE_ARTIFACT = "profile.json"
 SPEC_ARTIFACT = "variant.json"
+# Validation context marking a spec read back from a store (`VariantSpec.from_store`).
+_STORED = "stored"
 
 
 FINALIZED_MESSAGE = "A finalized Dataset Variant can't be changed; derive a new one"
@@ -63,10 +71,6 @@ class UnviableStrategyError(ValueError):
     """The Dataset Profile marks the Split Strategy not viable, with no override."""
 
 
-class SplitStrategyError(ValueError):
-    """The Split Strategy can't make a usable Split: no Training or Test share."""
-
-
 class VariantStoreError(RuntimeError):
     """The Project store disagrees with a variant: a missing or altered Manifest."""
 
@@ -74,7 +78,12 @@ class VariantStoreError(RuntimeError):
 class VariantSpec(BaseModel):
     """How a Dataset Variant is drawn from its Source Dataset, chosen by a person.
 
-    `holdout` names the Waves that form the Test set (None: drawn by Group).
+    The Test set is either `strategy`'s Test share, drawn by Group, or
+    `holdout`, the Waves that form it; then `strategy` gives only Training and
+    Validation shares of the remaining Waves. Neither, both, or no Training
+    share is refused (`split_problems`), except for a spec read back from a
+    store (`from_store`), so a variant finalized before that rule still loads.
+
     `allow_leaking` is the Project's explicit request to build a Split that
     puts a Group in more than one set. `allow_unviable_strategy` is its
     explicit request to use a Split Strategy the Dataset Profile marks not
@@ -99,6 +108,21 @@ class VariantSpec(BaseModel):
         if holdout is None or isinstance(holdout, str):
             return holdout
         return tuple(sorted(holdout))  # type: ignore[arg-type]
+
+    @model_validator(mode="after")
+    def _one_test_set(self, info: ValidationInfo) -> Self:
+        """Refuse a Split with no Training share, or not exactly one Test set."""
+        if info.context and info.context.get(_STORED):
+            return self
+        problems = split_problems(self.strategy, self.holdout)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    @classmethod
+    def from_store(cls, data: Mapping[str, Any]) -> Self:
+        """Read back a stored spec as it was finalized, under the rules of its day."""
+        return cls.model_validate(data, context={_STORED: True})
 
 
 class DatasetVariant:
@@ -129,14 +153,7 @@ class DatasetVariant:
         self._draw(spec)
 
     def _draw(self, spec: VariantSpec) -> None:
-        """Draw the Split and profile it; on any refusal, change nothing.
-
-        Raise `SplitStrategyError` for a Split Strategy with no Training or Test
-        share. (A variant finalized before this check still loads.)
-        """
-        problems = missing_sets(spec.strategy)
-        if problems:
-            raise SplitStrategyError("; ".join(problems))
+        """Draw the Split and profile it; on any refusal, change nothing."""
         manifest = draw_split(
             self._source,
             strategy=spec.strategy,
@@ -245,7 +262,7 @@ class DatasetVariant:
 
         Logged to MLflow as tags; nothing enforces them (`validation_plan`).
         """
-        return recommendation(self._spec.strategy)
+        return recommendation(self._spec.strategy, self._spec.holdout)
 
     @property
     def finalized(self) -> bool:
@@ -441,7 +458,7 @@ def load_variant(store: ProjectStore, run_id: str) -> DatasetVariant:
         msg = f"{manifest_path} no longer hashes to {digest}"
         raise VariantStoreError(msg)
     description = _load_json(store, run_id, SPEC_ARTIFACT)
-    spec = VariantSpec.model_validate(description["spec"])
+    spec = VariantSpec.from_store(description["spec"])
     profile = DatasetProfile.model_validate(_load_json(store, run_id, PROFILE_ARTIFACT))
     return DatasetVariant._from_store(  # noqa: SLF001
         manifest, spec, profile, run_id, manifest_path

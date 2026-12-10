@@ -87,11 +87,11 @@ The **Test set** is carved off first and is unseen until a model is finished. Th
 _Avoid_: using "val" and "test" interchangeably, evaluation set
 
 **Holdout**:
-The **Waves** a **Project** names to form a **Split**'s **Test set**, instead of letting the **Test set** be drawn at random by **Group**. The other sets come from the remaining **Waves**.
+The **Waves** a **Project** names to form a **Split**'s **Test set**, instead of a Test share drawn at random by **Group**. A **Split** takes its **Test set** from exactly one of the two. With a **Holdout**, the **Split Strategy** gives only the **Training set** and **Validation set** shares of the remaining **Waves**, such as 70:10.
 _Avoid_: fresh data, new-data set, a fourth set
 
 **Split Strategy**:
-The shape of a **Split**: 70/10/20, 60/20/20, or **Training set** + **Test set** with cross-validation. It is always chosen by a person. The **Dataset Profile** says which shapes give every label enough examples, counted in the variant's **Unit**, in every set.
+The shape of a **Split**: each set's share, such as 70/10/20 or 60/20/20, or, with a **Holdout** giving the **Test set**, only the **Training set** and **Validation set** shares, such as 70:10. It is always chosen by a person, and so is the number of cross-validation folds an **Experiment** uses; the **ML Framework** only recommends. The **Dataset Profile** says which shapes give every label enough examples, counted in the variant's **Unit**, in every set.
 _Avoid_: split config, fold setup
 
 **Dataset Profile**:

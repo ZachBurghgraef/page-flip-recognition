@@ -15,7 +15,6 @@ import pytest
 from pydantic import ValidationError
 from torch import nn
 
-from ml_framework import variants as variants_module
 from ml_framework.architectures import (
     ARCHITECTURES,
     Architecture,
@@ -423,7 +422,7 @@ def variants(
                 "file_hash": store_item(path, item_store),
                 "label": "a" if int(path.parent.name[1:]) % 2 == 0 else "b",
                 "group": path.parent.name,
-                "wave": "early",
+                "wave": "late" if path.stem == "0" else "early",
             }
             for path in paths
         ]
@@ -442,15 +441,19 @@ def variants(
         )
         variant.finalize(store, item_store)
         finalized[key] = variant
-    # As finalized before variants refused a Split Strategy with no Test share.
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(variants_module, "missing_sets", lambda _strategy: [])
-        no_test = DatasetVariant(
-            manifest,
-            VariantSpec(name="no-test", unit=Unit.ITEM, strategy=NO_TEST, seed=0),
+    # As finalized before variants refused a Split with no Test set, and one
+    # whose Holdout left a Test share ignored.
+    older = {
+        "no-test": {"strategy": NO_TEST, "holdout": None},
+        "holdout-and-share": {"strategy": SEVENTY_TEN_TWENTY, "holdout": ("late",)},
+    }
+    for key, fields in older.items():
+        spec = VariantSpec.from_store(
+            {"name": key, "unit": Unit.ITEM, "seed": 0, "allow_leaking": True} | fields
         )
-        no_test.finalize(store, item_store)
-    finalized["no-test"] = no_test
+        old = DatasetVariant(manifest, spec)
+        old.finalize(store, item_store)
+        finalized[key] = old
     finalized["draft"] = DatasetVariant(
         manifest,
         VariantSpec(name="draft", unit=Unit.GROUP, strategy=SEVENTY_TEN_TWENTY, seed=0),
@@ -563,3 +566,13 @@ def test_an_older_variant_with_no_test_set_is_rejected(
 
     with pytest.raises(VariantMismatchError, match="'80/20/0' has no Test share"):
         _declare_for(no_test).validate_variant(no_test)
+
+
+def test_an_older_variant_with_a_holdout_and_a_test_share_is_rejected(
+    variants: dict[str, DatasetVariant],
+) -> None:
+    """Its Test share was silently ignored; no Experiment runs on it now."""
+    old = variants["holdout-and-share"]
+
+    with pytest.raises(VariantMismatchError, match=r"but the Holdout \['late'\]"):
+        _declare_for(old).validate_variant(old)

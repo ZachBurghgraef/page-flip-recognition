@@ -7,9 +7,11 @@ import pytest
 from ml_framework.profile import SetName, SplitStrategy
 from ml_framework.validation_plan import (
     DEFAULT_K,
+    RECOMMENDED_HOLDOUT_SPLIT,
     RECOMMENDED_SPLIT,
     ValidationPlan,
     recommendation,
+    split_problems,
 )
 
 
@@ -83,12 +85,35 @@ def test_a_variant_build_is_recommended_70_10_20_and_its_k() -> None:
     }
 
 
-def test_no_test_set_can_not_run() -> None:
-    """The Candidate would never be scored on unseen data."""
-    problems = ValidationPlan(strategy=_strategy(80, 20, 0), k=5).problems()
+@pytest.mark.parametrize(
+    ("strategy", "holdout", "problem"),
+    [
+        (_strategy(80, 20, 0), None, "has no Test share and no Holdout is named"),
+        (_strategy(70, 10, 20), ("new",), "has a Test share of 1/5, but the Holdout"),
+        (_strategy(80, 20, 0), (), "A Holdout must name at least one Wave"),
+    ],
+)
+def test_exactly_one_test_set_is_required(
+    strategy: SplitStrategy, holdout: tuple[str, ...] | None, problem: str
+) -> None:
+    """A Test share or a Holdout: neither leaves the Candidate unscored."""
+    [given] = split_problems(strategy, holdout)
 
-    [problem] = problems
-    assert problem == (
-        "Split Strategy '80/20/0' has no Test share, so no Test set would ever "
-        "score the Candidate"
-    )
+    assert problem in given
+    assert ValidationPlan(strategy=strategy, holdout=holdout, k=5).problems() == [given]
+
+
+def test_a_holdout_with_training_and_validation_shares_can_run() -> None:
+    """7/8 and 1/8 of the remaining Waves; the Holdout is the Test set."""
+    plan = ValidationPlan(strategy=RECOMMENDED_HOLDOUT_SPLIT, holdout=("new",))
+
+    assert plan.problems() == []
+    assert plan.recommended_k == 8  # noqa: PLR2004 - from 7:1 alone
+
+
+def test_a_holdout_variant_is_recommended_70_10() -> None:
+    """With a Holdout, only the Training:Validation shares are recommended."""
+    assert recommendation(_strategy(75, 25, 0), ("new",)) == {
+        "recommended_split": "70:10",
+        "recommended_k": "4",
+    }

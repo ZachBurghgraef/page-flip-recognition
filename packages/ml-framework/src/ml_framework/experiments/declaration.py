@@ -271,7 +271,8 @@ class ExperimentDeclaration(Declared):
     def validation_plan(self, variant: DatasetVariant) -> ValidationPlan:
         """Return the variant's Split Strategy with the declared `k`, if any."""
         k = None if self.cross_validation is None else self.cross_validation.k
-        return ValidationPlan(strategy=variant.spec.strategy, k=k)
+        spec = variant.spec
+        return ValidationPlan(strategy=spec.strategy, holdout=spec.holdout, k=k)
 
     def validate_variant(self, variant: DatasetVariant) -> list[str]:
         """Check the declaration against the Dataset Variant it names.

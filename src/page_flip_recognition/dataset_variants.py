@@ -7,7 +7,8 @@
 All three use the same Frames, from the Source Dataset at SOURCE_ROOT (the
 repo's is `data/raw/images`):
 
-1. `frame-holdout-testing`: Frame unit, Holdout = Wave `testing`, opted in as a
+1. `frame-holdout-testing`: Frame unit, Holdout = Wave `testing` as the Test
+   set and 70:10 of the rest, opted in as a
    leaking Split, so the leak of the provider's split can be measured.
 2. `frame-grouped`: Frame unit, the default Split grouped by Recording.
 3. `recording-grouped`: Recording unit, the default Split, opted in to a Split
@@ -31,10 +32,11 @@ import functools
 import pathlib
 import sys
 from collections.abc import Callable, Sequence
+from fractions import Fraction
 
 import numpy as np
 from ml_framework.embeddings import embed_images
-from ml_framework.profile import Unit
+from ml_framework.profile import SetName, SplitStrategy, Unit
 from ml_framework.project_store import ProjectStore
 from ml_framework.variants import DatasetVariant, VariantSpec
 
@@ -46,17 +48,22 @@ from page_flip_recognition.source_dataset import ingest_source_dataset
 CLASSES = ("Not-flip", "Flip")
 SEED = 0
 _STRATEGIES = {strategy.name: strategy for strategy in PROFILE_POLICY.split_strategies}
+# With a Holdout as the Test set: 70/10/20's 70:10, so Validation is one eighth
+# of the `training` Wave.
+HOLDOUT_STRATEGY = SplitStrategy(
+    name="70:10",
+    shares={SetName.TRAINING: Fraction(7, 8), SetName.VALIDATION: Fraction(1, 8)},
+)
 
 
-# 70/10/20 is viable in Frames. With a Holdout the Test set is the Wave, and
-# only 70/10's ratio applies: Validation is one eighth of the `training` Wave.
-# In Recordings no Strategy is viable (#5); 60/20/20 gives the Validation and
-# Test sets the most Not-flip Recordings (about 10 each).
+# 70/10/20 is viable in Frames. In Recordings no Strategy is viable (#5);
+# 60/20/20 gives the Validation and Test sets the most Not-flip Recordings
+# (about 10 each).
 VARIANTS = (
     VariantSpec(
         name="frame-holdout-testing",
         unit=Unit.ITEM,
-        strategy=_STRATEGIES["70/10/20"],
+        strategy=HOLDOUT_STRATEGY,
         seed=SEED,
         holdout=("testing",),
         allow_leaking=True,

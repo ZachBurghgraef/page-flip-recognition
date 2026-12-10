@@ -3,10 +3,14 @@
 A Dataset Variant fixes the shares when it is built; an Experiment declaration
 chooses `k` (or no cross-validation). Both are a person's choices. The ML
 Framework only recommends: a `k` that splits the non-Test examples
-Training:Validation as the Split Strategy did, and a 70/10/20 Split. It
-refuses only what can't run at all.
+Training:Validation as the Split Strategy did, and a 70/10/20 Split (70:10
+of the remaining Waves, with a Holdout). It refuses only what can't run at all.
+
+The Test set comes from exactly one place: the Split Strategy's Test share,
+or a Holdout's Waves. `split_problems` refuses neither or both.
 """
 
+from collections.abc import Collection
 from fractions import Fraction
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,25 +29,43 @@ RECOMMENDED_SPLIT = SplitStrategy(
         SetName.TEST: Fraction(2, 10),
     },
 )
+# With a Holdout as the Test set: 70/10/20's Training:Validation ratio.
+RECOMMENDED_HOLDOUT_SPLIT = SplitStrategy(
+    name="70:10",
+    shares={SetName.TRAINING: Fraction(7, 8), SetName.VALIDATION: Fraction(1, 8)},
+)
 
 
-def missing_sets(strategy: SplitStrategy) -> list[str]:
-    """Return why `strategy` can't make a usable Split: no Training or Test share.
+def split_problems(
+    strategy: SplitStrategy, holdout: Collection[str] | None = None
+) -> list[str]:
+    """Return why `strategy` and `holdout` can't make a usable Split, if they can't.
 
-    Without a Training set there is nothing to fit weights on; without a Test
-    set the Candidate is never scored on unseen data. Either refuses a
-    Dataset Variant when it is drawn, and an Experiment on an older one.
+    There must be a Training share, to fit weights on, and a Test set, to
+    score the Candidate on unseen data: either a Test share or a Holdout,
+    never both, so nothing is silently ignored. With a Holdout, the Training
+    and Validation shares divide the remaining Waves and add up to 1.
     """
     problems = []
-    if strategy.shares.get(SetName.TRAINING, 0) == 0:
+    test_share = strategy.shares.get(SetName.TEST, Fraction(0))
+    if strategy.shares.get(SetName.TRAINING, Fraction(0)) == 0:
         problems.append(
             f"Split Strategy {strategy.name!r} has no Training share, so there is "
             "no Training set to fit weights on"
         )
-    if strategy.shares.get(SetName.TEST, 0) == 0:
+    if holdout is not None and not holdout:
+        problems.append("A Holdout must name at least one Wave")
+    elif holdout is None and test_share == 0:
         problems.append(
-            f"Split Strategy {strategy.name!r} has no Test share, so no Test set "
-            "would ever score the Candidate"
+            f"Split Strategy {strategy.name!r} has no Test share and no Holdout is "
+            "named, so no Test set would ever score the Candidate: give a Test "
+            "share or name a Holdout"
+        )
+    elif holdout is not None and test_share != 0:
+        problems.append(
+            f"Split Strategy {strategy.name!r} has a Test share of {test_share}, "
+            f"but the Holdout {sorted(holdout)} is the Test set; with a Holdout, "
+            "give only Training and Validation shares, such as 7/8 and 1/8"
         )
     return problems
 
@@ -52,12 +74,14 @@ class ValidationPlan(BaseModel):
     """How Trials are validated: a Split Strategy, and `k` folds or none.
 
     With `k`, each Trial trains on k folds of the non-Test examples; without,
-    on the Training set, validated on the Validation set.
+    on the Training set, validated on the Validation set. `holdout` is the
+    variant's Holdout, if it has one.
     """
 
     model_config = ConfigDict(frozen=True)
 
     strategy: SplitStrategy
+    holdout: tuple[str, ...] | None = None
     k: int | None = Field(default=None, ge=2)
 
     @property
@@ -74,16 +98,21 @@ class ValidationPlan(BaseModel):
     def recommended_k(self) -> int:
         """Return the `k` whose folds split Training:Validation as the Strategy did.
 
-        That is the ratio the Dataset Profile judged viability at. With no
-        Validation share, `DEFAULT_K`.
+        That is the ratio the Split was drawn at; the Test share, or the
+        Holdout, plays no part. With no Validation share, `DEFAULT_K`.
         """
         if self.validation_share == 0:
             return DEFAULT_K
         return max(2, round(self.training_share / self.validation_share) + 1)
 
+    @property
+    def recommended_split(self) -> SplitStrategy:
+        """Return 70/10/20, or its 70:10 Training:Validation with a Holdout."""
+        return RECOMMENDED_SPLIT if self.holdout is None else RECOMMENDED_HOLDOUT_SPLIT
+
     def problems(self) -> list[str]:
         """Return why Trials can't be trained, validated or tested, if they can't."""
-        problems = missing_sets(self.strategy)
+        problems = split_problems(self.strategy, self.holdout)
         if self.validation_share == 0 and self.k is None:
             problems.append(
                 f"Split Strategy {self.strategy.name!r} has no Validation set and "
@@ -104,12 +133,17 @@ class ValidationPlan(BaseModel):
         return [advice]
 
 
-def recommendation(strategy: SplitStrategy) -> dict[str, str]:
+def recommendation(
+    strategy: SplitStrategy, holdout: Collection[str] | None = None
+) -> dict[str, str]:
     """Return the recommended Split Strategy and `k` for a variant drawn by `strategy`.
 
     Shown and logged when a Dataset Variant is built, as advice only.
     """
+    plan = ValidationPlan(
+        strategy=strategy, holdout=None if holdout is None else tuple(holdout)
+    )
     return {
-        "recommended_split": RECOMMENDED_SPLIT.name,
-        "recommended_k": str(ValidationPlan(strategy=strategy).recommended_k),
+        "recommended_split": plan.recommended_split.name,
+        "recommended_k": str(plan.recommended_k),
     }

@@ -45,7 +45,8 @@ def draw_split(
 
     Without `holdout`, the Test set takes `strategy`'s Test share of the Items,
     drawn by Group. With `holdout`, the Test set is the Items of those Waves and
-    the Test share is unused. Either way the Validation set takes its share of
+    any Test share is unused (`VariantSpec` refuses one, so a Dataset Variant
+    never carries a share it ignores). Either way the Validation set takes its share of
     what remains, in proportion to the Training share; a Strategy with no
     Validation share gives no Validation set.
 
