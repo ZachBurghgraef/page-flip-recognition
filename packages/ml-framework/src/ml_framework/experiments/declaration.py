@@ -25,8 +25,6 @@ from fractions import Fraction
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
-    BaseModel,
-    ConfigDict,
     Field,
     JsonValue,
     field_validator,
@@ -40,7 +38,7 @@ from ml_framework.architectures import (
     FloatRange,
     SearchSpace,
 )
-from ml_framework.experiments.pipeline import DataPipelineDeclaration
+from ml_framework.experiments.pipeline import DataPipelineDeclaration, Declared
 from ml_framework.profile import SetName, SplitStrategy
 from ml_framework.variants import DatasetVariant
 
@@ -67,11 +65,7 @@ def architecture_choice(
     )
 
 
-class _Model(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-
-class CrossValidation(_Model):
+class CrossValidation(Declared):
     """Train each Trial on `k` folds of the non-Test examples (#11)."""
 
     k: int = Field(ge=2, description="The number of folds.")
@@ -85,7 +79,7 @@ class CrossValidation(_Model):
         return data
 
 
-class StudySettings(_Model):
+class StudySettings(Declared):
     """How the Study searches: how many Trials, and the metric it maximizes."""
 
     n_trials: int = Field(gt=0)
@@ -93,16 +87,22 @@ class StudySettings(_Model):
     direction: Literal["maximize"] = "maximize"
 
 
-class TrainingSettings(_Model):
+class TrainingSettings(Declared):
     """How each Trial trains and which of its checkpoints are kept."""
 
     max_epochs: int = Field(gt=0)
     early_stopping_patience: int = Field(gt=0)
-    lag_every_epochs: int = Field(default=15, gt=0)
-    keep_pruned_checkpoints: bool = True
+    lag_every_epochs: int = Field(
+        default=15,
+        gt=0,
+        description="Overwrite the `lag` checkpoint, kept beside `best`, this often.",
+    )
+    keep_pruned_checkpoints: bool = Field(
+        default=True, description="Keep the checkpoints of Trials the Study prunes."
+    )
 
 
-class FloatRangeBounds(_Model):
+class FloatRangeBounds(Declared):
     """A narrower `FloatRange` for one hyperparameter of the Search Space."""
 
     kind: Literal["float_range"] = "float_range"
@@ -115,7 +115,7 @@ class FloatRangeBounds(_Model):
         return FloatRange(self.low, self.high, log=self.log)
 
 
-class ChoiceBounds(_Model):
+class ChoiceBounds(Declared):
     """A narrower `Choice` for one hyperparameter of the Search Space."""
 
     kind: Literal["choice"] = "choice"
@@ -216,7 +216,7 @@ def _cross_validation_problem(
     )
 
 
-class ExperimentDeclaration(_Model):
+class ExperimentDeclaration(Declared):
     """One Experiment: a finalized Dataset Variant, a Data Pipeline and an Architecture.
 
     A Project subclasses it, narrowing `architecture` to its

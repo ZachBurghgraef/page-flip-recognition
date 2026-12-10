@@ -59,12 +59,14 @@ AugmentationTransform = enum.StrEnum(
 AugmentationTransform.__doc__ = "An Albumentations transform an Augmentation can run."
 
 
-class _Stage(BaseModel):
+class Declared(BaseModel):
+    """A declared choice: frozen, and refusing any field it does not name."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
-class ImageSourceStage(_Stage):
-    """The SOURCE that reads an image Item as an RGB array."""
+class ImageSourceStage(Declared):
+    """The Source that reads an image Item as an RGB array."""
 
     stage: Literal["image_source"] = "image_source"
 
@@ -73,8 +75,8 @@ class ImageSourceStage(_Stage):
         return image_source()
 
 
-class GrayscaleStage(_Stage):
-    """The PREPROCESSING stage that keeps one grey channel."""
+class GrayscaleStage(Declared):
+    """The Preprocessing stage that keeps one grey channel."""
 
     stage: Literal["grayscale"] = "grayscale"
 
@@ -83,8 +85,8 @@ class GrayscaleStage(_Stage):
         return grayscale()
 
 
-class ResizeStage(_Stage):
-    """The PREPROCESSING stage that resizes to `height` by `width`."""
+class ResizeStage(Declared):
+    """The Preprocessing stage that resizes to `height` by `width`."""
 
     stage: Literal["resize"] = "resize"
     height: int = Field(gt=0)
@@ -95,8 +97,8 @@ class ResizeStage(_Stage):
         return resize(height=self.height, width=self.width)
 
 
-class NormalizeStage(_Stage):
-    """The PREPROCESSING stage that scales pixels to (x / 255 - mean) / std."""
+class NormalizeStage(Declared):
+    """The Preprocessing stage that scales pixels to (x / 255 - mean) / std."""
 
     stage: Literal["normalize"] = "normalize"
     mean: float
@@ -107,8 +109,8 @@ class NormalizeStage(_Stage):
         return normalize(mean=self.mean, std=self.std)
 
 
-class AugmentationStage(_Stage):
-    """An AUGMENTATION running one Albumentations `transform` built from `params`.
+class AugmentationStage(Declared):
+    """An Augmentation running one Albumentations `transform` built from `params`.
 
     The transform is built when the declaration is parsed, so a param it
     doesn't take is rejected then. Whether it keeps the shape is checked when
@@ -159,10 +161,8 @@ StageDeclaration = Annotated[
 ]
 
 
-class DataPipelineDeclaration(BaseModel):
-    """A Data Pipeline's Pipeline Stages, in order, starting with its SOURCE."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
+class DataPipelineDeclaration(Declared):
+    """A Data Pipeline's Pipeline Stages, in order, starting with its Source."""
 
     stages: tuple[StageDeclaration, ...]
 

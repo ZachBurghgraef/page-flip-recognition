@@ -32,15 +32,17 @@ from page_flip_recognition import paths
 from page_flip_recognition.dataset_variants import CLASSES
 from page_flip_recognition.training_components import NUM_OUTPUTS
 
-PROJECT = paths.PROJECT_NAME
 ArchitectureName = architecture_choice(load_architectures())
 
 
 class Experiment(ExperimentDeclaration):
     """One page-flip Experiment, as a person declares it."""
 
-    project: Literal["page-flip"] = "page-flip"
+    project: Literal[paths.PROJECT_NAME] = paths.PROJECT_NAME  # type: ignore[valid-type]
     architecture: ArchitectureName  # type: ignore[valid-type]
+
+
+PROJECT = Experiment.model_fields["project"].default
 
 
 def check(

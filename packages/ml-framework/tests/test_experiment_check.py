@@ -7,12 +7,12 @@ from typing import Any
 import pandas as pd
 import pytest
 from mlflow import MlflowClient
-from mlflow.exceptions import MlflowException
 from torch import nn
 
 from ml_framework.architectures import (
     ARCHITECTURES,
     Architecture,
+    Choice,
     FloatRange,
     SearchSpace,
     load_architectures,
@@ -20,6 +20,7 @@ from ml_framework.architectures import (
 from ml_framework.experiments import (
     CheckError,
     CheckResult,
+    ChoiceBounds,
     DataPipelineDeclaration,
     ExperimentDeclaration,
     GrayscaleStage,
@@ -86,6 +87,27 @@ class ColourNet(Architecture):
         )
 
 
+class ChannelsNet(Architecture):
+    """Expects `channels` input channels: three by default, one also offered."""
+
+    name = "test_channels_net"
+    unit = Unit.ITEM
+    input_rank = 3
+    search_space = SearchSpace(channels=Choice([3, 1]))
+
+    def build_network(
+        self, input_shape: tuple[int, ...], num_outputs: int, channels: int = 3
+    ) -> nn.Module:
+        """Return a conv taking `channels`, a pool and one linear layer."""
+        del input_shape
+        return nn.Sequential(
+            nn.Conv2d(channels, 4, kernel_size=3),
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(4, num_outputs),
+        )
+
+
 @pytest.fixture(scope="module")
 def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     """Finalize an Item-unit and a Group-unit 70/10/20 variant of noise images.
@@ -121,8 +143,13 @@ def stores(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     return {"store": store, "item_store": item_store, "run_ids": run_ids}
 
 
-def _declare(run_id: str, architecture: str = "baseline_cnn") -> ExperimentDeclaration:
+def _declare(
+    run_id: str,
+    architecture: str = "baseline_cnn",
+    **overrides: Any,  # noqa: ANN401
+) -> ExperimentDeclaration:
     return ExperimentDeclaration(
+        **overrides,
         project="demo",
         name="noise",
         dataset_run_id=run_id,
@@ -178,7 +205,7 @@ def test_check_refuses_a_run_that_is_not_a_finalized_variant(
     stores: dict[str, Any],
 ) -> None:
     """A run ID the store doesn't hold fails before anything is built."""
-    with pytest.raises(MlflowException, match="0" * 32):
+    with pytest.raises(VariantStoreError, match="holds no run " + "0" * 32):
         _check(stores, _declare("0" * 32))
 
 
@@ -229,3 +256,19 @@ def test_a_missing_store_fails_as_a_variant_store_error(
             classes=CLASSES,
             num_outputs=1,
         )
+
+
+def test_check_builds_within_the_narrowed_search_space(
+    stores: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default the declaration narrows away is not the network checked."""
+    monkeypatch.setitem(ARCHITECTURES, ChannelsNet.name, ChannelsNet)
+    run_id = stores["run_ids"][Unit.ITEM]
+
+    with pytest.raises(CheckError, match="to have 3 channels"):
+        _check(stores, _declare(run_id, ChannelsNet.name))
+
+    narrowed = {"channels": ChoiceBounds(options=(1,))}
+    result = _check(stores, _declare(run_id, ChannelsNet.name, search_space=narrowed))
+
+    assert result.output_shape == (2, 1)

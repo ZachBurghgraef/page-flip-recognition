@@ -9,14 +9,17 @@ passes one batch of the Training set forward. Nothing is trained or logged.
 import dataclasses
 import pathlib
 from collections.abc import Sequence
+from typing import Any
 
 import torch
+from mlflow.exceptions import MlflowException
 from torch.utils.data import DataLoader
 
+from ml_framework.architectures import Architecture, Choice
 from ml_framework.experiments.declaration import ExperimentDeclaration
 from ml_framework.profile import SetName
 from ml_framework.project_store import ProjectStore
-from ml_framework.variants import load_variant
+from ml_framework.variants import VariantStoreError, load_variant
 
 
 class CheckError(RuntimeError):
@@ -37,6 +40,23 @@ class CheckResult:
     output_shape: tuple[int, ...]
 
 
+def _within_narrowed_bounds(
+    declaration: ExperimentDeclaration, architecture: type[Architecture]
+) -> dict[str, Any]:
+    """Return a value for each network hyperparameter the declaration narrows.
+
+    A default the narrowed bounds leave out is a network the Study never
+    builds, so `check` builds one it does: a Choice's first option, or a
+    FloatRange's low end.
+    """
+    own = architecture.network_defaults()
+    return {
+        name: bound.options[0] if isinstance(bound, Choice) else bound.low
+        for name, bound in declaration.resolved_search_space().items()
+        if name in own and name in declaration.search_space
+    }
+
+
 def check(  # noqa: PLR0913 - each argument is a Project's own choice
     declaration: ExperimentDeclaration,
     *,
@@ -51,14 +71,19 @@ def check(  # noqa: PLR0913 - each argument is a Project's own choice
     The Dataset Variant `declaration.dataset_run_id` is loaded from `store`
     (raising `VariantStoreError` unless it is a finalized variant there) and
     checked against the declaration (raising `VariantMismatchError`). The Data
-    Pipeline is built, then the Architecture with its default hyperparameters
-    for the pipeline's output shape and `num_outputs`. One batch of up to
-    `batch_size` Training set Items, read from the Item Store at
-    `item_store_root` and labelled by their index in `classes`, runs through
-    the training variant of the pipeline and the network. Raise `CheckError`,
-    naming the step and the shapes, if any of that fails.
+    Pipeline is built, then the Architecture for the pipeline's output shape
+    and `num_outputs`: with its default hyperparameters, except that each
+    one the declaration narrows takes a value its narrowed bounds allow. One
+    batch of up to `batch_size` Training set Items, read from the Item Store
+    at `item_store_root` and labelled by their index in `classes`, runs
+    through the training variant of the pipeline and the network. Raise
+    `CheckError`, naming the step and the shapes, if any of that fails.
     """
-    variant = load_variant(store, declaration.dataset_run_id)
+    try:
+        variant = load_variant(store, declaration.dataset_run_id)
+    except MlflowException as error:
+        msg = f"The Project store holds no run {declaration.dataset_run_id}: {error}"
+        raise VariantStoreError(msg) from error
     declaration.validate_variant(variant)
 
     try:
@@ -69,8 +94,11 @@ def check(  # noqa: PLR0913 - each argument is a Project's own choice
     input_shape = built.output_shape.tensor_shape
 
     architecture = declaration.architecture_class()
+    hyperparameters = _within_narrowed_bounds(declaration, architecture)
     try:
-        model = architecture(input_shape=input_shape, num_outputs=num_outputs)
+        model = architecture(
+            input_shape=input_shape, num_outputs=num_outputs, **hyperparameters
+        )
     except (ValueError, RuntimeError) as error:
         msg = (
             f"Building Architecture {architecture.name!r} for the Data Pipeline's "
