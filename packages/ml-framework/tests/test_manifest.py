@@ -3,7 +3,7 @@
 import pandas as pd
 import pytest
 
-from ml_framework.manifest import manifest_hash
+from ml_framework.manifest import canonical_order, effective_groups, manifest_hash
 
 
 def _small_manifest() -> pd.DataFrame:
@@ -72,3 +72,30 @@ def test_manifest_hash_changes_when_any_one_record_changes(
     changed.loc[record, column] = new_value
 
     assert manifest_hash(changed) != manifest_hash(manifest)
+
+
+def test_canonical_order_ignores_column_and_record_order() -> None:
+    """Columns by name, then Records by every column."""
+    manifest = _small_manifest()
+    shuffled = manifest[["group", "wave", "file_hash"]].iloc[[2, 0, 1]]
+
+    ordered = canonical_order(shuffled)
+
+    assert list(ordered.columns) == ["file_hash", "group", "wave"]
+    assert list(ordered["file_hash"]) == ["aa", "bb", "cc"]
+    pd.testing.assert_frame_equal(ordered, canonical_order(manifest))
+
+
+def test_an_item_with_no_declared_group_is_its_own_group() -> None:
+    """A blank or missing `group` becomes `item:<file_hash>`."""
+    manifest = pd.DataFrame(
+        {"file_hash": ["aa", "bb", "cc", "dd"], "group": ["g1", None, " ", "g1"]}
+    )
+
+    assert list(effective_groups(manifest)) == ["g1", "item:bb", "item:cc", "g1"]
+    assert list(effective_groups(manifest.drop(columns="group"))) == [
+        "item:aa",
+        "item:bb",
+        "item:cc",
+        "item:dd",
+    ]

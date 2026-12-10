@@ -38,8 +38,8 @@ SHARD_NAME = re.compile(r"[0-9a-f]{2}")
 STORED_ITEM_MODE = 0o444
 
 
-def _write_durably(target: pathlib.Path, data: bytes) -> None:
-    """Write `data` to `target` so that `target` is never seen half-written.
+def write_durably(target: pathlib.Path, data: bytes) -> None:
+    """Write `data` read-only to `target` so that `target` is never seen half-written.
 
     The bytes go to a uniquely named temp file in the same folder, are fsynced,
     then renamed over `target`; the folder is fsynced so the rename survives a
@@ -228,5 +228,27 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
             path,
         )
     target.parent.mkdir(parents=True, exist_ok=True)
-    _write_durably(target, data)
+    write_durably(target, data)
     return file_hash
+
+
+class MissingItemError(FileNotFoundError):
+    """No stored Item in the Item Store has this hash."""
+
+
+def find_item(store_root: pathlib.Path, file_hash: str) -> pathlib.Path:
+    """Return where the Item Store at `store_root` keeps the Item with this hash.
+
+    An Item is stored under its hash with its source's suffix, if any, which a
+    Manifest doesn't record; any suffix is accepted. Of Duplicates (the same
+    hash under two suffixes) the first by name is returned: their content is
+    the same. This finds the file without re-hashing it; `verify_store` checks
+    content. Raise `MissingItemError` if there is none.
+    """
+    shard = store_root / file_hash[:2]
+    if _is_real_folder(shard):
+        for stored in sorted(shard.iterdir()):
+            if name_hash(stored) == file_hash and _is_regular_file(stored):
+                return stored
+    msg = f"No Item with hash {file_hash} in the Item Store at {store_root}"
+    raise MissingItemError(msg)
