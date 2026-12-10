@@ -133,7 +133,7 @@ A distinct network family, such as a U-Net versus a PSPNet. It takes its input s
 _Avoid_: net, model (when the untrained design is meant)
 
 **Search Space**:
-The hyperparameter bounds an **Architecture** allows a **Study** to explore, including depth and width. It belongs to the **Architecture**, not to the training loop.
+The hyperparameter bounds an **Architecture** allows a **Study** to explore, including depth and width. It belongs to the **Architecture**, not to the training loop: each **Architecture** declares a default one, which an **Experiment** may narrow.
 _Avoid_: param grid, objective params
 
 **Experiment**:
