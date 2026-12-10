@@ -22,6 +22,8 @@ from page_flip_recognition.dataset_variants import VARIANTS, build_variants
 from page_flip_recognition.experiment import (
     ArchitectureName,
     Experiment,
+    MetricName,
+    Study,
     check,
     load,
     main,
@@ -52,6 +54,17 @@ def test_the_first_declaration_is_frames_split_by_recording_on_baseline_cnn() ->
     assert declaration.cross_validation is None
     assert FRAME_GROUPED.unit is Unit.ITEM
     assert FRAME_GROUPED.holdout is None
+
+
+def test_the_study_chooses_among_page_flips_metrics() -> None:
+    """Accuracy, F1, precision and recall among them; the declaration chooses."""
+    assert {"accuracy", "f1", "precision", "recall", "loss"} <= set(MetricName)
+    study = Study(
+        n_trials=1, objective="recall", direction="maximize", additional_metrics=["f1"]
+    )
+    assert study.objective == "recall"
+    with pytest.raises(ValidationError, match="objective"):
+        Study(n_trials=1, objective="r2", direction="maximize")
 
 
 def test_the_architectures_offered_are_the_registered_ones() -> None:
@@ -138,9 +151,15 @@ def test_the_check_command_checks_each_file(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`python -m page_flip_recognition.experiment check FILE`, on its own stores."""
+    """`python -m page_flip_recognition.experiment check FILE`, on its own stores.
+
+    It declares 5 folds on 70/10/20: that runs, with k=8 recommended.
+    """
     store, item_store, run_id = frame_grouped
-    declared = load(EXAMPLE).model_dump(mode="json") | {"dataset_run_id": run_id}
+    declared = load(EXAMPLE).model_dump(mode="json") | {
+        "dataset_run_id": run_id,
+        "cross_validation": {"k": 5},
+    }
     path = tmp_path / "noise.py"
     path.write_text(
         "from page_flip_recognition.experiment import Experiment\n"
@@ -160,6 +179,8 @@ def test_the_check_command_checks_each_file(
 
     assert capsys.readouterr().out == (
         f"{path}: ok, input (1, 512, 512), batch (2, 1, 512, 512) -> (2, 1)\n"
+        "  recommended: k=8 would fold Training:Validation as Split Strategy "
+        "'70/10/20' was drawn and profiled; k=5 is declared\n"
     )
 
 

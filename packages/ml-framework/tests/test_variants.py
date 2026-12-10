@@ -174,6 +174,8 @@ def test_finalizing_logs_one_dataset_run(
     assert tags["leaking"] == "true"
     assert tags["imbalanced"] == "false"
     assert tags["viable/70/10/20"] == "true"
+    assert tags["recommended_split"] == "70/10/20"
+    assert tags["recommended_k"] == "8"
     assert run.data.params["split_strategy"] == "70/10/20"
     assert run.data.params["holdout"] == "late"
     assert run.data.params["allow_leaking"] == "true"

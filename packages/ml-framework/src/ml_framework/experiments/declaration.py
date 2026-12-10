@@ -9,20 +9,21 @@ missing field as it is written. A declaration round-trips through JSON and
 exports a JSON Schema.
 
 Parsing needs no data. What only the Dataset Variant can tell, its Unit,
-whether it is finalized and its Split Strategy, is checked by
-`ExperimentDeclaration.validate_variant`.
+whether it is finalized and whether its Split Strategy and the declared `k`
+can run at all, is checked by `ExperimentDeclaration.validate_variant`, which
+returns advice (a recommended `k`) without enforcing it.
 
-The ML Framework can't know a Project's Architectures, so a Project subclasses
-`ExperimentDeclaration` and narrows `architecture` to the enum
-`architecture_choice` builds from its registry.
+The ML Framework can't know a Project's Architectures or metrics, so a Project
+subclasses `ExperimentDeclaration` and `StudySettings`, narrowing
+`architecture` to the enum `architecture_choice` builds from its registry,
+and the Study's metrics to the one `metric_choice` builds from its metric set.
 """
 
 import enum
 import pathlib
 import runpy
 from collections.abc import Mapping
-from fractions import Fraction
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     Field,
@@ -39,7 +40,8 @@ from ml_framework.architectures import (
     SearchSpace,
 )
 from ml_framework.experiments.pipeline import DataPipelineDeclaration, Declared
-from ml_framework.profile import SetName, SplitStrategy
+from ml_framework.training.components import MetricSet
+from ml_framework.validation_plan import DEFAULT_K, ValidationPlan
 from ml_framework.variants import DatasetVariant
 
 # The module-level name a declaration file binds its Experiment declaration to.
@@ -65,26 +67,40 @@ def architecture_choice(
     )
 
 
+def metric_choice(metric_set: MetricSet) -> type[enum.StrEnum]:
+    """Return an enum of what a Study can optimize and log: `loss` and each metric.
+
+    Pass the Project's `TrainingComponents.metrics`, so the choices are exactly
+    the metrics its Trials log, each as `val_<metric>` on the Validation set.
+    """
+    names = ["loss", *sorted(metric_set.make())]
+    return enum.StrEnum(  # type: ignore[return-value]
+        "MetricName", {name.upper(): name for name in names}, module=__name__
+    )
+
+
 class CrossValidation(Declared):
     """Train each Trial on `k` folds of the non-Test examples (#11)."""
 
-    k: int = Field(ge=2, description="The number of folds.")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _needs_k(cls, data: Any) -> Any:  # noqa: ANN401 - any input, as Pydantic passes it
-        if isinstance(data, Mapping) and "k" not in data:
-            msg = "CrossValidation needs k, the number of folds, such as k=5"
-            raise ValueError(msg)
-        return data
+    k: int = Field(default=DEFAULT_K, ge=2, description="The number of folds.")
 
 
 class StudySettings(Declared):
-    """How the Study searches: how many Trials, and the metric it maximizes."""
+    """How the Study searches: how many Trials, and which metric it optimizes.
+
+    `objective` and `additional_metrics` name metrics of the Project's metric
+    set, or `loss`, as measured on the Validation set. A Project narrows them
+    to its `metric_choice` enum.
+    """
 
     n_trials: int = Field(gt=0)
-    metric: Literal["f1"] = "f1"
-    direction: Literal["maximize"] = "maximize"
+    objective: str = Field(
+        min_length=1, description="The Validation set metric each Trial is scored by."
+    )
+    direction: Literal["maximize", "minimize"]
+    additional_metrics: tuple[str, ...] = Field(
+        default=(), description="Metrics logged with the objective for each Trial."
+    )
 
 
 class TrainingSettings(Declared):
@@ -185,37 +201,6 @@ def _choice_problem(
     return None
 
 
-def _cross_validation_problem(
-    cross_validation: CrossValidation | None, strategy: SplitStrategy
-) -> str | None:
-    """Return why the cross-validation choice doesn't fit the Split Strategy."""
-    training = strategy.shares.get(SetName.TRAINING, Fraction(0))
-    validation = strategy.shares.get(SetName.VALIDATION, Fraction(0))
-    if validation == 0:
-        if cross_validation is None:
-            return (
-                f"Split Strategy {strategy.name!r} has no Validation set, so the "
-                "Experiment needs cross-validation: declare CrossValidation(k=...)"
-            )
-        return None
-    if cross_validation is None:
-        return None
-    k = cross_validation.k
-    if training == (k - 1) * validation:
-        return None
-    ratio = training / validation
-    fitting = (
-        f"k={ratio + 1}"
-        if ratio.denominator == 1
-        else "no k (its Training:Validation ratio is not whole)"
-    )
-    return (
-        f"CrossValidation(k={k}) folds Training:Validation at {k - 1}:1, but Split "
-        f"Strategy {strategy.name!r} was drawn and profiled at {ratio}:1; "
-        f"{fitting} fits it, or declare no cross-validation"
-    )
-
-
 class ExperimentDeclaration(Declared):
     """One Experiment: a finalized Dataset Variant, a Data Pipeline and an Architecture.
 
@@ -283,13 +268,18 @@ class ExperimentDeclaration(Declared):
         narrowed = {name: bounds.build() for name, bounds in self.search_space.items()}
         return SearchSpace(**{**default, **narrowed})
 
-    def validate_variant(self, variant: DatasetVariant) -> None:
+    def validation_plan(self, variant: DatasetVariant) -> ValidationPlan:
+        """Return the variant's Split Strategy with the declared `k`, if any."""
+        k = None if self.cross_validation is None else self.cross_validation.k
+        return ValidationPlan(strategy=variant.spec.strategy, k=k)
+
+    def validate_variant(self, variant: DatasetVariant) -> list[str]:
         """Check the declaration against the Dataset Variant it names.
 
         Raise `VariantMismatchError` listing every problem: a draft variant,
         another run than `dataset_run_id`, an Architecture that takes another
-        Unit, or a cross-validation choice that doesn't fit the variant's Split
-        Strategy.
+        Unit, or a validation plan that can't run (`ValidationPlan.problems`).
+        Return the plan's recommendations, which are advice only.
         """
         spec = variant.spec
         architecture = self.architecture_class()
@@ -309,16 +299,14 @@ class ExperimentDeclaration(Declared):
                 f"Architecture {architecture.name!r} takes the {architecture.unit} "
                 f"Unit, but Dataset Variant {spec.name!r} has the {spec.unit} Unit"
             )
-        cross_validation = _cross_validation_problem(
-            self.cross_validation, spec.strategy
-        )
-        if cross_validation is not None:
-            problems.append(cross_validation)
+        plan = self.validation_plan(variant)
+        problems += plan.problems()
         if problems:
             raise VariantMismatchError(
                 f"Experiment {self.name!r} doesn't fit its Dataset Variant: "
                 + "; ".join(problems)
             )
+        return plan.recommendations()
 
 
 def load_declaration(path: pathlib.Path) -> ExperimentDeclaration:

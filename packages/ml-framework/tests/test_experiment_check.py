@@ -162,7 +162,7 @@ def _declare(
             )
         ),
         architecture=architecture,
-        study=StudySettings(n_trials=1),
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
         cross_validation=None,
         training=TrainingSettings(max_epochs=1, early_stopping_patience=1),
     )

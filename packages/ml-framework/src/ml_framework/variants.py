@@ -40,6 +40,7 @@ from ml_framework.profile import (
 )
 from ml_framework.project_store import ProjectStore
 from ml_framework.splits import draw_split
+from ml_framework.validation_plan import recommendation
 
 DATASETS_EXPERIMENT = "datasets"
 RUN_TYPE = "dataset"
@@ -228,6 +229,14 @@ class DatasetVariant:
         return flags
 
     @property
+    def recommendation(self) -> dict[str, str]:
+        """Return the recommended Split Strategy and cross-validation `k`, as advice.
+
+        Logged to MLflow as tags; nothing enforces them (`validation_plan`).
+        """
+        return recommendation(self._spec.strategy)
+
+    @property
     def finalized(self) -> bool:
         """Return whether the variant is locked and logged."""
         return self._finalized
@@ -303,6 +312,7 @@ class DatasetVariant:
                 "variant_hash": self.variant_hash,
                 "unit": str(self._spec.unit),
                 **{key: str(value).lower() for key, value in self.flags.items()},
+                **self.recommendation,
             },
         )
         run_id = run.info.run_id

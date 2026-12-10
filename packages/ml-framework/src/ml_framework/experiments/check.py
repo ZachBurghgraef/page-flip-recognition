@@ -32,12 +32,14 @@ class CheckResult:
 
     `input_shape` is the Data Pipeline's per-example output, the shape the
     Architecture was built from; `batch_shape` and `output_shape` are the real
-    batch's, in and out.
+    batch's, in and out. `recommendations` is advice on the validation plan,
+    such as a recommended `k`; nothing enforces it.
     """
 
     input_shape: tuple[int, ...]
     batch_shape: tuple[int, ...]
     output_shape: tuple[int, ...]
+    recommendations: tuple[str, ...] = ()
 
 
 def _within_narrowed_bounds(
@@ -84,7 +86,7 @@ def check(  # noqa: PLR0913 - each argument is a Project's own choice
     except MlflowException as error:
         msg = f"The Project store holds no run {declaration.dataset_run_id}: {error}"
         raise VariantStoreError(msg) from error
-    declaration.validate_variant(variant)
+    recommendations = tuple(declaration.validate_variant(variant))
 
     try:
         built = declaration.data_pipeline.build().build()
@@ -142,5 +144,8 @@ def check(  # noqa: PLR0913 - each argument is a Project's own choice
         )
         raise CheckError(msg)
     return CheckResult(
-        input_shape=input_shape, batch_shape=batch_shape, output_shape=output_shape
+        input_shape=input_shape,
+        batch_shape=batch_shape,
+        output_shape=output_shape,
+        recommendations=recommendations,
     )

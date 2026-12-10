@@ -39,11 +39,16 @@ from ml_framework.experiments import (
     VariantMismatchError,
     architecture_choice,
     load_declaration,
+    metric_choice,
 )
 from ml_framework.item_store import store_item
 from ml_framework.profile import SetName, SplitStrategy, Unit
 from ml_framework.project_store import ProjectStore
 from ml_framework.testing import write_noise_images
+from ml_framework.training.components import (
+    BINARY_CLASSIFICATION_METRICS,
+    binary_classification_metrics,
+)
 from ml_framework.variants import DatasetVariant, VariantSpec
 
 RUN_ID = "0123456789abcdef0123456789abcdef"
@@ -64,13 +69,22 @@ TRAINING_AND_TEST = SplitStrategy(
 )
 
 ArchitectureName = architecture_choice(load_architectures())
+MetricName = metric_choice(binary_classification_metrics())
+
+
+class DemoStudy(StudySettings):
+    """How a Project narrows the Study's metrics to its metric set's."""
+
+    objective: MetricName  # type: ignore[valid-type]
+    additional_metrics: tuple[MetricName, ...] = ()  # type: ignore[valid-type]
 
 
 class DemoExperiment(ExperimentDeclaration):
-    """How a Project narrows the declaration: its name and its Architectures."""
+    """How a Project narrows the declaration: its name, Architectures and metrics."""
 
     project: Literal["demo"] = "demo"
     architecture: ArchitectureName  # type: ignore[valid-type]
+    study: DemoStudy
 
 
 class GroupNet(Architecture):
@@ -110,7 +124,7 @@ def _fields(**overrides: Any) -> dict[str, Any]:  # noqa: ANN401
         "dataset_run_id": RUN_ID,
         "data_pipeline": _pipeline(),
         "architecture": "baseline_cnn",
-        "study": StudySettings(n_trials=3),
+        "study": DemoStudy(n_trials=3, objective="f1", direction="maximize"),
         "cross_validation": None,
         "training": TrainingSettings(max_epochs=5, early_stopping_patience=2),
     } | overrides
@@ -128,16 +142,12 @@ def _errors(error: pytest.ExceptionInfo[ValidationError]) -> str:
 
 
 def test_a_declaration_holds_the_issues_settings() -> None:
-    """Study maximizes F1; lag checkpoints every 15 epochs, pruned ones kept."""
+    """Lag checkpoints every 15 epochs, pruned ones kept, check on."""
     declaration = _declare()
 
     assert declaration.project == "demo"
     assert declaration.architecture == ArchitectureName("baseline_cnn")
     assert declaration.architecture_class() is ARCHITECTURES["baseline_cnn"]
-    assert (declaration.study.metric, declaration.study.direction) == (
-        "f1",
-        "maximize",
-    )
     assert declaration.training.lag_every_epochs == 15  # noqa: PLR2004
     assert declaration.training.keep_pruned_checkpoints is True
     assert declaration.check is True
@@ -171,14 +181,62 @@ def test_the_json_schema_lists_the_choices() -> None:
     assert set(schema["required"]) >= {"cross_validation", "study", "training"}
 
 
-def test_cross_validation_without_k_is_rejected() -> None:
-    """A choice that needs more fields can't be made without them."""
-    with pytest.raises(ValidationError) as error:
-        DemoExperiment.model_validate(
-            {**_declare().model_dump(), "cross_validation": {}}
-        )
+def test_cross_validation_defaults_to_five_folds() -> None:
+    """`k` is the person's choice; left out, it is 5."""
+    declaration = DemoExperiment.model_validate(
+        {**_declare().model_dump(), "cross_validation": {}}
+    )
 
-    assert "CrossValidation needs k, the number of folds" in _errors(error)
+    assert declaration.cross_validation == CrossValidation(k=5)
+
+
+@pytest.mark.parametrize(
+    ("objective", "direction", "additional"),
+    [
+        ("f1", "maximize", ("accuracy", "precision", "recall")),
+        ("accuracy", "maximize", ()),
+        ("precision", "maximize", ("recall",)),
+        ("loss", "minimize", ("f1",)),
+    ],
+)
+def test_the_study_objective_and_direction_are_choices(
+    objective: str, direction: str, additional: tuple[str, ...]
+) -> None:
+    """Any metric of the Project's metric set, or the loss, either direction."""
+    study = DemoStudy(
+        n_trials=1,
+        objective=objective,
+        direction=direction,
+        additional_metrics=additional,
+    )
+
+    assert (study.objective, study.direction) == (objective, direction)
+    assert tuple(study.additional_metrics) == additional
+
+
+def test_the_metric_choices_are_the_metric_sets() -> None:
+    """`metric_choice` offers the loss and every metric the set logs."""
+    assert sorted(MetricName) == sorted(["loss", *BINARY_CLASSIFICATION_METRICS])
+
+
+@pytest.mark.parametrize(
+    ("fields", "problem"),
+    [
+        ({"objective": "fame", "direction": "maximize"}, "objective"),
+        ({"objective": "f1", "direction": "upward"}, "direction"),
+        ({"objective": "f1"}, "direction"),
+        (
+            {"objective": "f1", "direction": "maximize", "additional_metrics": ["x"]},
+            "additional_metrics",
+        ),
+    ],
+)
+def test_a_study_metric_outside_the_metric_set_is_rejected(
+    fields: dict[str, Any], problem: str
+) -> None:
+    """The direction must be chosen; metrics must be the metric set's."""
+    with pytest.raises(ValidationError, match=problem):
+        DemoStudy(n_trials=1, **fields)
 
 
 def test_cross_validation_needs_at_least_two_folds() -> None:
@@ -444,37 +502,39 @@ def test_every_problem_is_listed_at_once(variants: dict[str, DatasetVariant]) ->
 
 
 @pytest.mark.parametrize(
-    ("variant", "cross_validation", "problem"),
+    ("variant", "k", "recommendations"),
     [
-        ("70/10/20", None, None),
-        ("70/10/20", 8, None),
-        ("70/10/20", 5, "drawn and profiled at 7:1; k=8 fits it"),
-        ("five-folds", 5, None),
-        ("five-folds", None, None),
-        ("five-folds", 3, "at 4:1; k=5 fits it"),
-        ("80/20", 3, None),
-        ("80/20", None, "has no Validation set"),
+        ("70/10/20", None, []),
+        ("70/10/20", 8, []),
+        ("70/10/20", 5, ["k=8 would fold Training:Validation as Split Strategy"]),
+        ("five-folds", 5, []),
+        ("five-folds", None, []),
+        ("five-folds", 3, ["k=5 would fold"]),
+        ("80/20", 3, ["k=5 would fold"]),
+        ("80/20", 5, []),
     ],
 )
-def test_the_cross_validation_choice_must_fit_the_split_strategy(
+def test_any_k_runs_and_a_mismatched_one_is_only_advised(
     variants: dict[str, DatasetVariant],
     variant: str,
-    cross_validation: int | None,
-    problem: str | None,
+    k: int | None,
+    recommendations: list[str],
 ) -> None:
-    """Folds split the non-Test examples k-1:1, as the Split Strategy was drawn.
-
-    With no Validation set, cross-validation is the only way to validate.
-    """
+    """The person chooses k; the recommended k only comes back as advice."""
     declaration = _declare_for(
-        variants[variant],
-        cross_validation=None
-        if cross_validation is None
-        else CrossValidation(k=cross_validation),
+        variants[variant], cross_validation=None if k is None else CrossValidation(k=k)
     )
 
-    if problem is None:
-        declaration.validate_variant(variants[variant])
-    else:
-        with pytest.raises(VariantMismatchError, match=problem):
-            declaration.validate_variant(variants[variant])
+    advice = declaration.validate_variant(variants[variant])
+
+    assert len(advice) == len(recommendations)
+    for given, expected in zip(advice, recommendations, strict=True):
+        assert given.startswith(expected)
+
+
+def test_no_validation_set_and_no_cross_validation_is_rejected(
+    variants: dict[str, DatasetVariant],
+) -> None:
+    """Nothing would drive early stopping or score a Trial: it can't run."""
+    with pytest.raises(VariantMismatchError, match="has no Validation set"):
+        _declare_for(variants["80/20"]).validate_variant(variants["80/20"])

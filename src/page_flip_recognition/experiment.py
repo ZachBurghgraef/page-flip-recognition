@@ -5,7 +5,8 @@
 
 Each file under `experiments/` binds one `Experiment` to `EXPERIMENT`
 (ADR 0004). `Experiment` is the ML Framework's `ExperimentDeclaration` with
-page-flip's name and the Architectures `load_architectures` registers.
+page-flip's name, the Architectures `load_architectures` registers, and a
+`Study` whose objective and additional metrics are page-flip's metrics.
 `check` passes one real batch of a declared Experiment forward, using
 page-flip's stores, classes and number of outputs. `schema` prints the JSON
 Schema a web client can build declarations from.
@@ -22,17 +23,30 @@ from ml_framework.architectures import load_architectures
 from ml_framework.experiments import (
     CheckResult,
     ExperimentDeclaration,
+    StudySettings,
     architecture_choice,
     load_declaration,
+    metric_choice,
 )
 from ml_framework.experiments import check as check_experiment
 from ml_framework.project_store import ProjectStore
 
 from page_flip_recognition import paths
 from page_flip_recognition.dataset_variants import CLASSES
-from page_flip_recognition.training_components import NUM_OUTPUTS
+from page_flip_recognition.training_components import (
+    NUM_OUTPUTS,
+    TRAINING_COMPONENTS,
+)
 
 ArchitectureName = architecture_choice(load_architectures())
+MetricName = metric_choice(TRAINING_COMPONENTS.metrics)
+
+
+class Study(StudySettings):
+    """page-flip's Study settings: metrics from its binary classification set."""
+
+    objective: MetricName  # type: ignore[valid-type]
+    additional_metrics: tuple[MetricName, ...] = ()  # type: ignore[valid-type]
 
 
 class Experiment(ExperimentDeclaration):
@@ -40,6 +54,7 @@ class Experiment(ExperimentDeclaration):
 
     project: Literal[paths.PROJECT_NAME] = paths.PROJECT_NAME  # type: ignore[valid-type]
     architecture: ArchitectureName  # type: ignore[valid-type]
+    study: Study
 
 
 PROJECT = Experiment.model_fields["project"].default
@@ -104,6 +119,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"{path}: ok, input {result.input_shape}, "
             f"batch {result.batch_shape} -> {result.output_shape}\n"
         )
+        for advice in result.recommendations:
+            sys.stdout.write(f"  recommended: {advice}\n")
 
 
 if __name__ == "__main__":

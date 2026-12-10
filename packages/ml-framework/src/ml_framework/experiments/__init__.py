@@ -17,6 +17,7 @@ from ml_framework.experiments.declaration import (
     VariantMismatchError,
     architecture_choice,
     load_declaration,
+    metric_choice,
 )
 from ml_framework.experiments.pipeline import (
     AugmentationStage,
@@ -49,4 +50,5 @@ __all__ = [
     "architecture_choice",
     "check",
     "load_declaration",
+    "metric_choice",
 ]

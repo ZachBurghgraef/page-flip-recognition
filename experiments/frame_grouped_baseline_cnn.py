@@ -14,11 +14,10 @@ from ml_framework.experiments import (
     ImageSourceStage,
     NormalizeStage,
     ResizeStage,
-    StudySettings,
     TrainingSettings,
 )
 
-from page_flip_recognition.experiment import Experiment
+from page_flip_recognition.experiment import Experiment, Study
 
 EXPERIMENT = Experiment(
     name="frame-grouped-baseline-cnn",
@@ -35,7 +34,12 @@ EXPERIMENT = Experiment(
         )
     ),
     architecture="baseline_cnn",
-    study=StudySettings(n_trials=25),
+    study=Study(
+        n_trials=25,
+        objective="f1",
+        direction="maximize",
+        additional_metrics=("accuracy", "precision", "recall"),
+    ),
     cross_validation=None,
     training=TrainingSettings(max_epochs=100, early_stopping_patience=10),
 )

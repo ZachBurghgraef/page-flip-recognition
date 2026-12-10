@@ -155,6 +155,7 @@ def test_the_command_line_prints_each_variants_run(
     lines = capsys.readouterr().out.splitlines()
     assert [line.split(":")[0] for line in lines] == VARIANT_NAMES
     assert "leaking=True" in lines[0]
+    assert all("recommended_split=70/10/20, recommended_k=" in line for line in lines)
 
 
 @pytest.mark.skipif(
@@ -198,4 +199,7 @@ def test_a_dry_run_drafts_and_prints_flags_without_finalizing(
     assert [line.split(":")[0] for line in lines] == VARIANT_NAMES
     assert all(": draft (" in line for line in lines)
     assert "allow_unviable_strategy=True" in lines[2]
+    # Advice only: 70/10/20 folds 7:1 (k=8), 60/20/20 folds 3:1 (k=4).
+    assert lines[1].endswith("[recommended_split=70/10/20, recommended_k=8]")
+    assert lines[2].endswith("[recommended_split=70/10/20, recommended_k=4]")
     assert not store_root.exists()
