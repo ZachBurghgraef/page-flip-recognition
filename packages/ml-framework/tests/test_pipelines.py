@@ -289,3 +289,11 @@ def test_a_stage_whose_params_are_not_json_is_refused_when_declared(
     """The hash and description need JSON params, so the error comes up front."""
     with pytest.raises(TypeError, match=f"{param!r}.*JSON"):
         declare()  # type: ignore[operator]
+
+
+def test_an_image_shape_converts_to_a_channels_first_tensor_shape() -> None:
+    """What an Architecture is built from: (channels, height, width), plain ints."""
+    shape = ImageShape(height=24, width=40, channels=Channels.RGB)
+
+    assert shape.tensor_shape == (3, 24, 40)
+    assert all(type(size) is int for size in shape.tensor_shape)

@@ -6,6 +6,8 @@ from typing import Any
 import lightning as L
 import optuna
 
+from ml_framework.architectures import Architecture
+from ml_framework.training.components import TrainingComponents
 from ml_framework.training.objective import build_objective
 
 logger = logging.getLogger(__name__)
@@ -14,7 +16,8 @@ logger = logging.getLogger(__name__)
 def run_optimization(
     config: dict[str, Any],
     data_module: type[L.LightningDataModule],
-    model: type[L.LightningModule],
+    architecture: type[Architecture],
+    components: TrainingComponents,
 ) -> None:
     """Run `config["n_trials"]` Trials, minimising val_loss, and log the best one.
 
@@ -29,7 +32,12 @@ def run_optimization(
     )
 
     study.optimize(
-        build_objective(config, data_module=data_module, model=model),
+        build_objective(
+            config,
+            data_module=data_module,
+            architecture=architecture,
+            components=components,
+        ),
         n_trials=config["n_trials"],
     )
 
