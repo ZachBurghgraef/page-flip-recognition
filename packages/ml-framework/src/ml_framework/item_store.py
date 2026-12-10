@@ -38,8 +38,8 @@ SHARD_NAME = re.compile(r"[0-9a-f]{2}")
 STORED_ITEM_MODE = 0o444
 
 
-def _write_durably(target: pathlib.Path, data: bytes) -> None:
-    """Write `data` to `target` so that `target` is never seen half-written.
+def write_durably(target: pathlib.Path, data: bytes) -> None:
+    """Write `data` read-only to `target` so that `target` is never seen half-written.
 
     The bytes go to a uniquely named temp file in the same folder, are fsynced,
     then renamed over `target`; the folder is fsynced so the rename survives a
@@ -228,7 +228,7 @@ def store_item(path: pathlib.Path, store_root: pathlib.Path) -> str:
             path,
         )
     target.parent.mkdir(parents=True, exist_ok=True)
-    _write_durably(target, data)
+    write_durably(target, data)
     return file_hash
 
 
