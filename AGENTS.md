@@ -14,7 +14,7 @@ Multi-context: `GLOSSARY-MAP.md` points to the page-flip Project's glossary (rep
 
 ### Adding an Architecture
 
-Put a new module in `packages/ml-framework/src/ml_framework/architectures/` (or a Project's own architectures package), subclass `Architecture`, set `name`, `unit` and `search_space`, implement `build_network(input_shape, <hyperparameters with defaults>)`, and decorate the class with `@register_architecture`. The training contract (loss, optimizer, metrics) comes from the base class; don't override it. `load_architectures(package)` finds the module by walking the package, and `test_architecture_registry.py` fails if the decorator is missing or the name is taken. A Project keeping its own Architectures adds the same `unregistered_architectures(package) == []` test for its package.
+An Architecture subclasses `Architecture`, declares its name, Unit, input rank and default Search Space, builds its network from the input shape and number of outputs, and carries `@register_architecture`. Loss, optimizer and metrics are injected by the Project, never set by the Architecture. See `docs/agents/architectures.md`.
 
 ### Feature review pages
 
