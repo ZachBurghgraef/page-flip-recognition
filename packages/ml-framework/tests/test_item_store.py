@@ -6,7 +6,13 @@ import stat
 
 import pytest
 
-from ml_framework.item_store import ShardNotAFolderError, quarantine, store_item
+from ml_framework.item_store import (
+    MissingItemError,
+    ShardNotAFolderError,
+    find_item,
+    quarantine,
+    store_item,
+)
 from ml_framework.testing import (
     quarantine_path,
     quarantined_contents,
@@ -307,3 +313,27 @@ def test_a_failed_write_leaves_no_item_and_no_temp_file(
         store_item(source / "a.jpg", store_root)
 
     assert snapshot_files(store_root) == {}
+
+
+def test_find_item_returns_the_stored_copy_whatever_its_suffix(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """A Manifest records no suffix, so `.jpg` and none are both found."""
+    store_item(source / "a.jpg", store_root)
+    (source / "d").write_bytes(b"item two")
+    store_item(source / "d", store_root)
+
+    assert find_item(store_root, ITEM_ONE) == stored_path(store_root, ITEM_ONE, ".jpg")
+    assert find_item(store_root, ITEM_TWO) == stored_path(store_root, ITEM_TWO, "")
+
+
+def test_find_item_raises_for_a_hash_not_stored(
+    source: pathlib.Path, store_root: pathlib.Path
+) -> None:
+    """Neither an unstored hash nor a missing store yields a path."""
+    store_item(source / "a.jpg", store_root)
+
+    with pytest.raises(MissingItemError, match=ITEM_TWO):
+        find_item(store_root, ITEM_TWO)
+    with pytest.raises(MissingItemError):
+        find_item(store_root / "absent", ITEM_ONE)
