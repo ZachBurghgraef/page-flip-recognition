@@ -61,7 +61,7 @@ def test_no_training_set_can_not_run() -> None:
     """There is nothing to fit weights on."""
     plan = ValidationPlan(strategy=_strategy(0, 50, 50))
 
-    assert any("no Training set" in problem for problem in plan.problems())
+    assert any("no Training share" in problem for problem in plan.problems())
 
 
 def test_a_k_other_than_the_recommended_one_is_advised_on() -> None:
@@ -81,3 +81,14 @@ def test_a_variant_build_is_recommended_70_10_20_and_its_k() -> None:
         "recommended_split": "70/10/20",
         "recommended_k": "4",
     }
+
+
+def test_no_test_set_can_not_run() -> None:
+    """The Candidate would never be scored on unseen data."""
+    problems = ValidationPlan(strategy=_strategy(80, 20, 0), k=5).problems()
+
+    [problem] = problems
+    assert problem == (
+        "Split Strategy '80/20/0' has no Test share, so no Test set would ever "
+        "score the Candidate"
+    )

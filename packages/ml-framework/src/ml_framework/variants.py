@@ -40,7 +40,7 @@ from ml_framework.profile import (
 )
 from ml_framework.project_store import ProjectStore
 from ml_framework.splits import draw_split
-from ml_framework.validation_plan import recommendation
+from ml_framework.validation_plan import missing_sets, recommendation
 
 DATASETS_EXPERIMENT = "datasets"
 RUN_TYPE = "dataset"
@@ -61,6 +61,10 @@ class FinalizedVariantError(RuntimeError):
 
 class UnviableStrategyError(ValueError):
     """The Dataset Profile marks the Split Strategy not viable, with no override."""
+
+
+class SplitStrategyError(ValueError):
+    """The Split Strategy can't make a usable Split: no Training or Test share."""
 
 
 class VariantStoreError(RuntimeError):
@@ -125,7 +129,14 @@ class DatasetVariant:
         self._draw(spec)
 
     def _draw(self, spec: VariantSpec) -> None:
-        """Draw the Split and profile it; on any refusal, change nothing."""
+        """Draw the Split and profile it; on any refusal, change nothing.
+
+        Raise `SplitStrategyError` for a Split Strategy with no Training or Test
+        share. (A variant finalized before this check still loads.)
+        """
+        problems = missing_sets(spec.strategy)
+        if problems:
+            raise SplitStrategyError("; ".join(problems))
         manifest = draw_split(
             self._source,
             strategy=spec.strategy,

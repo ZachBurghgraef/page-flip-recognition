@@ -10,6 +10,7 @@ import pytest
 import torch
 from mlflow import MlflowClient
 
+from ml_framework import variants
 from ml_framework.item_store import MissingItemError, store_item
 from ml_framework.manifest import manifest_hash
 from ml_framework.profile import (
@@ -25,6 +26,7 @@ from ml_framework.testing import write_noise_images
 from ml_framework.variants import (
     DatasetVariant,
     FinalizedVariantError,
+    SplitStrategyError,
     UnviableStrategyError,
     VariantSpec,
     VariantStoreError,
@@ -472,3 +474,44 @@ def test_a_finalized_variants_profile_and_spec_cannot_be_edited_in_place(
 
     assert variant.profile.class_balance["a"] == pytest.approx(0.5)
     assert variant.spec.strategy.shares[SetName.TEST] == Fraction(1, 5)
+
+
+@pytest.mark.parametrize(
+    ("shares", "missing"),
+    [
+        (
+            {SetName.TRAINING: Fraction(4, 5), SetName.VALIDATION: Fraction(1, 5)},
+            "Test",
+        ),
+        (
+            {SetName.VALIDATION: Fraction(1, 2), SetName.TEST: Fraction(1, 2)},
+            "Training",
+        ),
+    ],
+)
+def test_a_split_strategy_without_a_training_or_test_share_is_refused(
+    source_manifest: pd.DataFrame, shares: dict[SetName, Fraction], missing: str
+) -> None:
+    """Such a variant can't be drafted, so it can never be finalized."""
+    strategy = SplitStrategy(name="lopsided", shares=shares)
+
+    with pytest.raises(SplitStrategyError, match=f"'lopsided' has no {missing} share"):
+        _draft(source_manifest, strategy=strategy)
+
+
+def test_a_variant_finalized_without_a_test_share_still_loads(
+    source_manifest: pd.DataFrame,
+    store: ProjectStore,
+    item_store: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One finalized before the check came in stays readable."""
+    no_test = SplitStrategy(
+        name="80/20/0",
+        shares={SetName.TRAINING: Fraction(4, 5), SetName.VALIDATION: Fraction(1, 5)},
+    )
+    monkeypatch.setattr(variants, "missing_sets", lambda _strategy: [])
+    run_id = _draft(source_manifest, strategy=no_test).finalize(store, item_store)
+    monkeypatch.undo()
+
+    assert load_variant(store, run_id).spec.strategy == no_test

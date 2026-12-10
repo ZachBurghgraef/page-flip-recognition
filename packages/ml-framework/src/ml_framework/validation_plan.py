@@ -27,6 +27,27 @@ RECOMMENDED_SPLIT = SplitStrategy(
 )
 
 
+def missing_sets(strategy: SplitStrategy) -> list[str]:
+    """Return why `strategy` can't make a usable Split: no Training or Test share.
+
+    Without a Training set there is nothing to fit weights on; without a Test
+    set the Candidate is never scored on unseen data. Either refuses a
+    Dataset Variant when it is drawn, and an Experiment on an older one.
+    """
+    problems = []
+    if strategy.shares.get(SetName.TRAINING, 0) == 0:
+        problems.append(
+            f"Split Strategy {strategy.name!r} has no Training share, so there is "
+            "no Training set to fit weights on"
+        )
+    if strategy.shares.get(SetName.TEST, 0) == 0:
+        problems.append(
+            f"Split Strategy {strategy.name!r} has no Test share, so no Test set "
+            "would ever score the Candidate"
+        )
+    return problems
+
+
 class ValidationPlan(BaseModel):
     """How Trials are validated: a Split Strategy, and `k` folds or none.
 
@@ -61,13 +82,8 @@ class ValidationPlan(BaseModel):
         return max(2, round(self.training_share / self.validation_share) + 1)
 
     def problems(self) -> list[str]:
-        """Return why Trials can't be trained or validated at all, if they can't."""
-        problems = []
-        if self.training_share == 0:
-            problems.append(
-                f"Split Strategy {self.strategy.name!r} has no Training set to fit "
-                "weights on"
-            )
+        """Return why Trials can't be trained, validated or tested, if they can't."""
+        problems = missing_sets(self.strategy)
         if self.validation_share == 0 and self.k is None:
             problems.append(
                 f"Split Strategy {self.strategy.name!r} has no Validation set and "

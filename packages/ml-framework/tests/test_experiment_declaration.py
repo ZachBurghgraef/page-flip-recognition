@@ -15,6 +15,7 @@ import pytest
 from pydantic import ValidationError
 from torch import nn
 
+from ml_framework import variants as variants_module
 from ml_framework.architectures import (
     ARCHITECTURES,
     Architecture,
@@ -66,6 +67,11 @@ FIVE_FOLDS = SplitStrategy.cross_validation(
 TRAINING_AND_TEST = SplitStrategy(
     name="80/20",
     shares={SetName.TRAINING: Fraction(4, 5), SetName.TEST: Fraction(1, 5)},
+)
+
+NO_TEST = SplitStrategy(
+    name="80/20/0",
+    shares={SetName.TRAINING: Fraction(4, 5), SetName.VALIDATION: Fraction(1, 5)},
 )
 
 ArchitectureName = architecture_choice(load_architectures())
@@ -436,6 +442,15 @@ def variants(
         )
         variant.finalize(store, item_store)
         finalized[key] = variant
+    # As finalized before variants refused a Split Strategy with no Test share.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(variants_module, "missing_sets", lambda _strategy: [])
+        no_test = DatasetVariant(
+            manifest,
+            VariantSpec(name="no-test", unit=Unit.ITEM, strategy=NO_TEST, seed=0),
+        )
+        no_test.finalize(store, item_store)
+    finalized["no-test"] = no_test
     finalized["draft"] = DatasetVariant(
         manifest,
         VariantSpec(name="draft", unit=Unit.GROUP, strategy=SEVENTY_TEN_TWENTY, seed=0),
@@ -538,3 +553,13 @@ def test_no_validation_set_and_no_cross_validation_is_rejected(
     """Nothing would drive early stopping or score a Trial: it can't run."""
     with pytest.raises(VariantMismatchError, match="has no Validation set"):
         _declare_for(variants["80/20"]).validate_variant(variants["80/20"])
+
+
+def test_an_older_variant_with_no_test_set_is_rejected(
+    variants: dict[str, DatasetVariant],
+) -> None:
+    """It loads, but no Experiment can run on it: no Test set scores a Candidate."""
+    no_test = variants["no-test"]
+
+    with pytest.raises(VariantMismatchError, match="'80/20/0' has no Test share"):
+        _declare_for(no_test).validate_variant(no_test)
