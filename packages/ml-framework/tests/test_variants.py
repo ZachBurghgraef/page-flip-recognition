@@ -25,8 +25,9 @@ from ml_framework.testing import write_noise_images
 from ml_framework.variants import (
     DatasetVariant,
     FinalizedVariantError,
+    UnviableStrategyError,
+    VariantSpec,
     VariantStoreError,
-    draft_variant,
     load_variant,
 )
 
@@ -90,15 +91,22 @@ def store(tmp_path: pathlib.Path) -> ProjectStore:
     return ProjectStore(tmp_path / "projects" / "demo")
 
 
-def _draft(source_manifest: pd.DataFrame, **overrides: object) -> DatasetVariant:
-    arguments: dict = {
+def _draft(
+    source_manifest: pd.DataFrame,
+    *,
+    policy: ProfilePolicy = POLICY,
+    **overrides: object,
+) -> DatasetVariant:
+    """Draft a 70/10/20 Item-unit variant, with `overrides` to its spec."""
+    spec: dict = {
         "name": "grouped",
         "unit": Unit.ITEM,
         "strategy": SEVENTY_TEN_TWENTY,
         "seed": 0,
-        "policy": POLICY,
     }
-    return draft_variant(source_manifest, **(arguments | overrides))
+    return DatasetVariant(
+        source_manifest, VariantSpec(**(spec | overrides)), policy=policy
+    )
 
 
 def test_a_draft_carries_its_split_and_profile_flags(
@@ -115,6 +123,7 @@ def test_a_draft_carries_its_split_and_profile_flags(
         "needs_fallback_strategy": False,
         "viable/70/10/20": True,
         "viable/60/20/20": True,
+        "allow_unviable_strategy": False,
     }
 
 
@@ -233,10 +242,10 @@ def test_changes_to_a_finalized_variant_make_a_new_draft(
     assert derived.finalize(store, item_store) != run_id
 
 
-def test_finalizing_the_same_manifest_and_unit_again_reuses_its_run(
+def test_finalizing_the_same_variant_again_reuses_its_run(
     source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
 ) -> None:
-    """Identity is the Manifest hash and the Unit."""
+    """Same Manifest and spec: the same run. Another Unit is another variant."""
     run_id = _draft(source_manifest).finalize(store, item_store)
 
     assert _draft(source_manifest).finalize(store, item_store) == run_id
@@ -338,7 +347,7 @@ def test_a_group_unit_variant_is_not_loaded_yet(
 def test_the_spec_artifact_records_the_split_strategy(
     source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
 ) -> None:
-    """The person's chosen Split Strategy is kept with the run."""
+    """The person's chosen Split Strategy and the policy are kept with the run."""
     variant = _draft(source_manifest)
     run_id = variant.finalize(store, item_store)
 
@@ -347,5 +356,117 @@ def test_the_spec_artifact_records_the_split_strategy(
     )
 
     written = json.loads(pathlib.Path(local).read_text())
-    assert written["strategy"]["name"] == "70/10/20"
-    assert written["holdout"] is None
+    assert written["spec"]["strategy"]["name"] == "70/10/20"
+    assert written["spec"]["holdout"] is None
+    assert written["policy"]["min_examples_per_set"] == POLICY.min_examples_per_set
+
+
+def test_an_unviable_strategy_is_refused_unless_allowed(
+    source_manifest: pd.DataFrame,
+) -> None:
+    """Twenty Groups can't give every label 100 examples in every set."""
+    strict = POLICY.model_copy(update={"min_examples_per_set": 100})
+    with pytest.raises(UnviableStrategyError, match="70/10/20"):
+        _draft(source_manifest, policy=strict)
+
+    variant = _draft(source_manifest, policy=strict, allow_unviable_strategy=True)
+
+    assert variant.flags["viable/70/10/20"] is False
+    assert variant.flags["allow_unviable_strategy"] is True
+
+
+def test_a_refused_change_leaves_the_draft_as_it_was(
+    source_manifest: pd.DataFrame,
+) -> None:
+    """A redraw that is refused doesn't half-change the draft."""
+    variant = _draft(source_manifest)
+    before = variant.manifest
+
+    with pytest.raises(LeakingSplitError):
+        variant.change(holdout=["late"])
+
+    pd.testing.assert_frame_equal(variant.manifest, before)
+    assert variant.spec.holdout is None
+
+
+def test_the_unviable_strategy_override_is_logged(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """As a param and, with the other flags, as a tag."""
+    strict = POLICY.model_copy(update={"min_examples_per_set": 100})
+    variant = _draft(source_manifest, policy=strict, allow_unviable_strategy=True)
+
+    run = MlflowClient(tracking_uri=store.tracking_uri).get_run(
+        variant.finalize(store, item_store)
+    )
+
+    assert run.data.params["allow_unviable_strategy"] == "true"
+    assert run.data.tags["allow_unviable_strategy"] == "true"
+    assert run.data.tags["viable/70/10/20"] == "false"
+
+
+def test_the_digest_is_the_manifest_hash_cut_for_mlflow(
+    source_manifest: pd.DataFrame,
+) -> None:
+    """MLflow's dataset digest holds at most 36 characters."""
+    variant = _draft(source_manifest)
+
+    assert variant.digest == variant.manifest_hash[:36]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"name": "renamed"},
+        {"allow_leaking": True},
+        {"allow_unviable_strategy": True},
+    ],
+)
+def test_a_different_spec_on_the_same_manifest_gets_its_own_run(
+    source_manifest: pd.DataFrame,
+    store: ProjectStore,
+    item_store: pathlib.Path,
+    change: dict,
+) -> None:
+    """Identity is the Manifest hash and the variant hash, not the Manifest alone."""
+    variant = _draft(source_manifest)
+    run_id = variant.finalize(store, item_store)
+    other = variant.derive(**change)
+
+    assert other.manifest_hash == variant.manifest_hash
+    assert other.finalize(store, item_store) != run_id
+
+
+def test_a_different_policy_on_the_same_manifest_gets_its_own_run(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """The policy decides the flags, so it is part of the variant."""
+    run_id = _draft(source_manifest).finalize(store, item_store)
+    looser = POLICY.model_copy(update={"imbalance_tolerance": 0.5})
+
+    assert _draft(source_manifest, policy=looser).finalize(store, item_store) != run_id
+
+
+def test_loading_refuses_a_run_that_did_not_finish(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """A run marked FAILED was never a finalized variant."""
+    run_id = _draft(source_manifest).finalize(store, item_store)
+    MlflowClient(tracking_uri=store.tracking_uri).set_terminated(run_id, "FAILED")
+
+    with pytest.raises(VariantStoreError, match="FAILED"):
+        load_variant(store, run_id)
+
+
+def test_a_finalized_variants_profile_and_spec_cannot_be_edited_in_place(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """The profile's and spec's dicts are handed out as copies."""
+    variant = _draft(source_manifest)
+    variant.finalize(store, item_store)
+
+    variant.profile.class_balance["a"] = 1.0
+    variant.spec.strategy.shares[SetName.TEST] = Fraction(1)
+
+    assert variant.profile.class_balance["a"] == pytest.approx(0.5)
+    assert variant.spec.strategy.shares[SetName.TEST] == Fraction(1, 5)

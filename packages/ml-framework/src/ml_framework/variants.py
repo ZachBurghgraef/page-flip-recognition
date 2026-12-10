@@ -11,8 +11,8 @@ Only a finalized variant feeds an Experiment: it serves each set of its Split
 as a torch Dataset reading Items from the Project's Item Store.
 """
 
+import hashlib
 import json
-import os
 import pathlib
 import tempfile
 from collections.abc import Callable, Sequence
@@ -28,8 +28,8 @@ from mlflow.entities import Dataset, DatasetInput, InputTag
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from ml_framework.datasets import LazyImageDataset
-from ml_framework.item_store import find_item
-from ml_framework.manifest import manifest_hash
+from ml_framework.item_store import find_item, write_durably
+from ml_framework.manifest import effective_groups, manifest_hash
 from ml_framework.profile import (
     DatasetProfile,
     ProfilePolicy,
@@ -49,11 +49,17 @@ DIGEST_LENGTH = 36
 MANIFEST_ARTIFACT = "manifest.csv"
 PROFILE_ARTIFACT = "profile.json"
 SPEC_ARTIFACT = "variant.json"
-READ_ONLY = 0o444
+
+
+FINALIZED_MESSAGE = "A finalized Dataset Variant can't be changed; derive a new one"
 
 
 class FinalizedVariantError(RuntimeError):
     """A finalized Dataset Variant was changed, or a draft was used as final."""
+
+
+class UnviableStrategyError(ValueError):
+    """The Dataset Profile marks the Split Strategy not viable, with no override."""
 
 
 class VariantStoreError(RuntimeError):
@@ -65,7 +71,10 @@ class VariantSpec(BaseModel):
 
     `holdout` names the Waves that form the Test set (None: drawn by Group).
     `allow_leaking` is the Project's explicit request to build a Split that
-    puts a Group in more than one set; it is stored with the variant.
+    puts a Group in more than one set. `allow_unviable_strategy` is its
+    explicit request to use a Split Strategy the Dataset Profile marks not
+    viable (too few examples of some label in some set). Both are stored and
+    logged with the variant.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -76,6 +85,7 @@ class VariantSpec(BaseModel):
     seed: int
     holdout: tuple[str, ...] | None = None
     allow_leaking: bool = False
+    allow_unviable_strategy: bool = False
 
     @field_validator("holdout", mode="before")
     @classmethod
@@ -114,6 +124,7 @@ class DatasetVariant:
         self._draw(spec)
 
     def _draw(self, spec: VariantSpec) -> None:
+        """Draw the Split and profile it; on any refusal, change nothing."""
         manifest = draw_split(
             self._source,
             strategy=spec.strategy,
@@ -121,23 +132,36 @@ class DatasetVariant:
             holdout=spec.holdout,
             allow_leaking=spec.allow_leaking,
         )
-        self._spec = spec
-        self._manifest = manifest
-        self._profile = profile_dataset(
+        profile = profile_dataset(
             manifest, unit=spec.unit, policy=self._policy, embeddings=self._embeddings
         )
+        viability = profile.split_viability.get(spec.strategy.name)
+        unviable = viability is not None and not viability.viable
+        if unviable and not spec.allow_unviable_strategy:
+            msg = (
+                f"The Dataset Profile marks {spec.strategy.name!r} not viable "
+                f"in the {spec.unit} unit; allow an unviable Split Strategy "
+                "to use it anyway"
+            )
+            raise UnviableStrategyError(msg)
+        self._spec = spec
+        self._manifest = manifest
+        self._profile = profile
+
+    def _respec(self, changes: dict[str, Any]) -> VariantSpec:
+        """Return this variant's spec with `changes`, validated afresh."""
+        return VariantSpec.model_validate({**self._spec.model_dump(), **changes})
 
     def __setattr__(self, name: str, value: object) -> None:
         """Refuse every change once finalized."""
         if self._finalized:
-            msg = "A finalized Dataset Variant can't be changed; derive a new one"
-            raise FinalizedVariantError(msg)
+            raise FinalizedVariantError(FINALIZED_MESSAGE)
         super().__setattr__(name, value)
 
     @property
     def spec(self) -> VariantSpec:
-        """Return how this variant was drawn."""
-        return self._spec
+        """Return a copy of how this variant was drawn."""
+        return self._spec.model_copy(deep=True)
 
     @property
     def manifest(self) -> pd.DataFrame:
@@ -146,20 +170,47 @@ class DatasetVariant:
 
     @property
     def manifest_hash(self) -> str:
-        """Return the hash of the Manifest: this variant's identity, with its Unit."""
+        """Return the Manifest's hash: with `variant_hash`, the variant's identity."""
         return manifest_hash(self._manifest)
 
     @property
+    def digest(self) -> str:
+        """Return the Manifest hash cut to MLflow's dataset digest length.
+
+        The digest `log_input` records for this variant, here and on every
+        Study and Trial run that uses it.
+        """
+        return self.manifest_hash[:DIGEST_LENGTH]
+
+    @property
+    def variant_hash(self) -> str:
+        """Return the sha256 of the variant's spec and profile policy, as logged.
+
+        Two variants with the same Manifest but a different name, Holdout,
+        override or policy have different hashes, so each gets its own run.
+        """
+        canonical = json.dumps(self._description(), sort_keys=True)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _description(self) -> dict[str, object]:
+        """Return the spec and profile policy, as written to `variant.json`."""
+        return {
+            "spec": self._spec.model_dump(mode="json"),
+            "policy": self._profile.policy.model_dump(mode="json"),
+        }
+
+    @property
     def profile(self) -> DatasetProfile:
-        """Return the Dataset Profile, counted in the variant's Unit."""
-        return self._profile
+        """Return a copy of the Dataset Profile, counted in the variant's Unit."""
+        return self._profile.model_copy(deep=True)
 
     @property
     def flags(self) -> dict[str, bool]:
         """Return the Dataset Profile's flags, as logged to MLflow as tags.
 
         `leaking` and `imbalanced` always; `needs_fallback_strategy` when the
-        policy names a fallback; `viable/<Split Strategy>` for each judged one.
+        policy names a fallback; `viable/<Split Strategy>` for each judged one;
+        and `allow_unviable_strategy`, the Project's override of viability.
         """
         flags = {
             "leaking": self._profile.leaking,
@@ -173,6 +224,7 @@ class DatasetVariant:
                 for name, viability in self._profile.split_viability.items()
             }
         )
+        flags["allow_unviable_strategy"] = self._spec.allow_unviable_strategy
         return flags
 
     @property
@@ -197,15 +249,16 @@ class DatasetVariant:
         makes a new variant instead.
         """
         if self._finalized:
-            msg = "A finalized Dataset Variant can't be changed; derive a new one"
-            raise FinalizedVariantError(msg)
-        self._draw(VariantSpec.model_validate({**self._spec.model_dump(), **changes}))
+            raise FinalizedVariantError(FINALIZED_MESSAGE)
+        self._draw(self._respec(changes))
 
     def derive(self, **changes: Any) -> "DatasetVariant":  # noqa: ANN401
         """Return a new draft of the same Source Dataset, with `changes` to the spec."""
-        spec = VariantSpec.model_validate({**self._spec.model_dump(), **changes})
         return DatasetVariant(
-            self._source, spec, policy=self._policy, embeddings=self._embeddings
+            self._source,
+            self._respec(changes),
+            policy=self._policy,
+            embeddings=self._embeddings,
         )
 
     def finalize(self, store: ProjectStore, item_store_root: pathlib.Path) -> str:
@@ -213,8 +266,8 @@ class DatasetVariant:
 
         Every Item must be in the Item Store at `item_store_root`. The Manifest
         is written read-only to `store.variants` as `<manifest hash>.csv`. If
-        this store already holds a finalized variant with the same Manifest
-        hash and Unit, it isn't logged again: its run ID is returned.
+        this store already holds a finalized run with the same Manifest hash
+        and `variant_hash`, it isn't logged again: its run ID is returned.
         """
         if self._finalized:
             msg = f"Already finalized as run {self._run_id}"
@@ -225,7 +278,7 @@ class DatasetVariant:
         manifest_path = _store_manifest(self._manifest, store.variants, digest)
         client = MlflowClient(tracking_uri=store.tracking_uri)
         experiment_id = _datasets_experiment(client, store)
-        run_id = _existing_run(client, experiment_id, digest, self._spec.unit)
+        run_id = _existing_run(client, experiment_id, digest, self.variant_hash)
         if run_id is None:
             run_id = self._log(client, experiment_id, manifest_path, digest)
         self._run_id = run_id
@@ -247,6 +300,7 @@ class DatasetVariant:
             tags={
                 "run_type": RUN_TYPE,
                 "manifest_hash": digest,
+                "variant_hash": self.variant_hash,
                 "unit": str(self._spec.unit),
                 **{key: str(value).lower() for key, value in self.flags.items()},
             },
@@ -264,12 +318,12 @@ class DatasetVariant:
             client.log_dict(
                 run_id, self._profile.model_dump(mode="json"), PROFILE_ARTIFACT
             )
-            client.log_dict(run_id, self._spec.model_dump(mode="json"), SPEC_ARTIFACT)
+            client.log_dict(run_id, self._description(), SPEC_ARTIFACT)
             dataset = mlflow.data.from_pandas(
                 self._manifest,
                 source=str(manifest_path.resolve()),
                 name=self._spec.name,
-                digest=digest[:DIGEST_LENGTH],
+                digest=self.digest,
             )
             client.log_inputs(
                 run_id,
@@ -341,44 +395,20 @@ class DatasetVariant:
         return variant
 
 
-def draft_variant(  # noqa: PLR0913
-    source_manifest: pd.DataFrame,
-    *,
-    name: str,
-    unit: Unit,
-    strategy: SplitStrategy,
-    seed: int,
-    holdout: Sequence[str] | None = None,
-    allow_leaking: bool = False,
-    policy: ProfilePolicy | None = None,
-    embeddings: np.ndarray | None = None,
-) -> DatasetVariant:
-    """Draft a Dataset Variant from a Source Dataset's Manifest.
-
-    The Split Strategy is passed explicitly: nothing is picked automatically.
-    See `VariantSpec` for the fields and `DatasetVariant` for the rest.
-    """
-    spec = VariantSpec(
-        name=name,
-        unit=unit,
-        strategy=strategy,
-        seed=seed,
-        holdout=holdout,
-        allow_leaking=allow_leaking,
-    )
-    return DatasetVariant(source_manifest, spec, policy=policy, embeddings=embeddings)
-
-
 def load_variant(store: ProjectStore, run_id: str) -> DatasetVariant:
     """Return the finalized Dataset Variant logged as `run_id` in `store`.
 
-    Its Manifest is read from `store.variants` and must still hash to the
-    run's `manifest_hash`; raise `VariantStoreError` if it is missing or not.
+    Raise `VariantStoreError` unless the run is a `run_type=dataset` run that
+    finished, and its Manifest, read from `store.variants`, still hashes to
+    the run's `manifest_hash`.
     """
     client = MlflowClient(tracking_uri=store.tracking_uri)
     run = client.get_run(run_id)
     if run.data.tags.get("run_type") != RUN_TYPE:
         msg = f"Run {run_id} is not a finalized Dataset Variant"
+        raise VariantStoreError(msg)
+    if run.info.status != "FINISHED":
+        msg = f"Run {run_id} is {run.info.status}, not FINISHED: never finalized"
         raise VariantStoreError(msg)
     digest = run.data.tags["manifest_hash"]
     manifest_path = store.variants / f"{digest}.csv"
@@ -389,14 +419,15 @@ def load_variant(store: ProjectStore, run_id: str) -> DatasetVariant:
     if manifest_hash(manifest) != digest:
         msg = f"{manifest_path} no longer hashes to {digest}"
         raise VariantStoreError(msg)
-    spec = VariantSpec.model_validate(_load_json(store, run_id, SPEC_ARTIFACT))
+    description = _load_json(store, run_id, SPEC_ARTIFACT)
+    spec = VariantSpec.model_validate(description["spec"])
     profile = DatasetProfile.model_validate(_load_json(store, run_id, PROFILE_ARTIFACT))
     return DatasetVariant._from_store(  # noqa: SLF001
         manifest, spec, profile, run_id, manifest_path
     )
 
 
-def _load_json(store: ProjectStore, run_id: str, artifact: str) -> object:
+def _load_json(store: ProjectStore, run_id: str, artifact: str) -> Any:  # noqa: ANN401
     """Return the JSON artifact `artifact` of run `run_id`, parsed."""
     with tempfile.TemporaryDirectory() as folder:
         local = mlflow.artifacts.download_artifacts(
@@ -422,18 +453,8 @@ def _store_manifest(
             msg = f"{target} exists but doesn't hash to {digest}"
             raise VariantStoreError(msg)
         return target
-    fd, partial_name = tempfile.mkstemp(dir=folder, prefix=f".{target.name}.")
-    partial = pathlib.Path(partial_name)
-    try:
-        with os.fdopen(fd, "w", newline="") as partial_file:
-            manifest.to_csv(partial_file, index=False, lineterminator="\n")
-            partial_file.flush()
-            os.fsync(partial_file.fileno())
-        partial.chmod(READ_ONLY)
-        partial.replace(target)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+    csv = manifest.to_csv(index=False, lineterminator="\n")
+    write_durably(target, csv.encode("utf-8"))
     return target
 
 
@@ -448,14 +469,15 @@ def _datasets_experiment(client: MlflowClient, store: ProjectStore) -> str:
 
 
 def _existing_run(
-    client: MlflowClient, experiment_id: str, digest: str, unit: Unit
+    client: MlflowClient, experiment_id: str, digest: str, variant_hash: str
 ) -> str | None:
-    """Return the run already finalizing this Manifest in this Unit, if any."""
+    """Return the finished run of this Manifest and variant hash, if any."""
     runs = client.search_runs(
         [experiment_id],
         filter_string=(
             f"tags.run_type = '{RUN_TYPE}' and tags.manifest_hash = '{digest}' "
-            f"and tags.unit = '{unit}' and attributes.status = 'FINISHED'"
+            f"and tags.variant_hash = '{variant_hash}' "
+            "and attributes.status = 'FINISHED'"
         ),
         max_results=1,
     )
@@ -474,6 +496,7 @@ def _params(spec: VariantSpec, digest: str) -> dict[str, str]:
         "seed": str(spec.seed),
         "holdout": "none" if spec.holdout is None else ",".join(spec.holdout),
         "allow_leaking": str(spec.allow_leaking).lower(),
+        "allow_unviable_strategy": str(spec.allow_unviable_strategy).lower(),
         "manifest_hash": digest,
     }
 
@@ -482,7 +505,7 @@ def _metrics(manifest: pd.DataFrame, profile: DatasetProfile) -> dict[str, float
     """Return the Dataset Profile's numbers, flattened to MLflow metric keys."""
     metrics = {
         "items": float(len(manifest)),
-        "groups": float(manifest["group"].nunique()),
+        "groups": float(effective_groups(manifest).nunique()),
         "leaking_groups": float(len(profile.leaking_groups)),
         **{f"class_balance/{k}": v for k, v in profile.class_balance.items()},
     }
