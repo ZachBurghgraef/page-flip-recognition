@@ -424,3 +424,23 @@ def test_a_group_with_two_labels_is_refused() -> None:
 
     with pytest.raises(ManifestShapeError, match="g-0"):
         profile_dataset(manifest, unit=Unit.GROUP)
+
+
+def test_an_item_with_no_group_is_its_own_group() -> None:
+    """Two ungrouped Items in two sets don't leak; each counts once as a Group."""
+    manifest = pd.DataFrame(
+        {
+            "file_hash": ["h1", "h2", "h3"],
+            "label": ["a", "a", "b"],
+            "group": [None, "", "g"],
+            "set": ["training", "test", "test"],
+        }
+    )
+
+    profile = profile_dataset(manifest, unit=Unit.GROUP)
+
+    assert profile.leaking is False
+    assert profile.examples_per_set == {
+        "training": {"a": 1, "b": 0},
+        "test": {"a": 1, "b": 1},
+    }

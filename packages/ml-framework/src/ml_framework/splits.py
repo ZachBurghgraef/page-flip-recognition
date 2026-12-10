@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
 
+from ml_framework.manifest import canonical_order, effective_groups
 from ml_framework.profile import SetName, SplitStrategy
 
 
@@ -55,8 +56,8 @@ def draw_split(
     `allow_leaking` is False.
     """
     # Positions, not the caller's index, so a repeated index label can't clash.
-    ordered = _canonical_order(manifest.reset_index(drop=True))
-    groups = _groups(ordered)
+    ordered = canonical_order(manifest.reset_index(drop=True))
+    groups = effective_groups(ordered)
     labels = ordered["label"].astype(str)
     sets = pd.Series(SetName.TRAINING.value, index=ordered.index, dtype=object)
 
@@ -88,22 +89,9 @@ def draw_split(
 
 def leaking_groups(split: pd.DataFrame) -> list[str]:
     """Return, sorted, every Group with Items in more than one set of `split`."""
-    sets_per_group = split.assign(group=_groups(split)).groupby("group")["set"]
+    sets_per_group = split.assign(group=effective_groups(split)).groupby("group")["set"]
     counts = sets_per_group.nunique()
     return sorted(str(group) for group in counts.index[counts > 1])
-
-
-def _canonical_order(manifest: pd.DataFrame) -> pd.DataFrame:
-    """Sort Records by every column, as `manifest_hash` does, so order can't count."""
-    columns = sorted(manifest.columns)
-    return manifest.sort_values(columns, kind="stable")
-
-
-def _groups(manifest: pd.DataFrame) -> pd.Series:
-    """Return each Record's Group; an Item with no Group is its own Group."""
-    groups = manifest["group"].astype(object)
-    blank = groups.isna() | (groups.astype(str).str.strip() == "")
-    return groups.where(~blank, "item:" + manifest["file_hash"].astype(str)).astype(str)
 
 
 def _share_of_rest(strategy: SplitStrategy) -> Fraction:

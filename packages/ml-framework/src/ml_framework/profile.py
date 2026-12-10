@@ -2,6 +2,7 @@
 
 A Manifest is profiled in a Unit: each example is one Item, or one whole Group.
 The Manifest needs `label`, `group` and `set` columns; `set` holds the Split.
+An Item with a blank `group` is its own Group, named by its `file_hash`.
 """
 
 import enum
@@ -17,6 +18,7 @@ from ml_framework.diversity import (
     intraclass_correlation,
     vendi_score,
 )
+from ml_framework.manifest import effective_groups
 
 
 class Unit(enum.StrEnum):
@@ -167,6 +169,8 @@ def profile_dataset(
     Group, whatever the Unit; without embeddings they are None.
     """
     policy = policy or ProfilePolicy()
+    # An Item with no declared Group is its own Group.
+    manifest = manifest.assign(group=effective_groups(manifest))
     _check_shape(manifest)
     if embeddings is not None and len(embeddings) != len(manifest):
         msg = f"{len(embeddings)} embeddings for {len(manifest)} Items"
