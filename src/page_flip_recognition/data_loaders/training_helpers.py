@@ -16,6 +16,7 @@ from ml_framework.pipelines import (
 from torch.utils.data import DataLoader
 
 from page_flip_recognition.data_loaders.get_data_helpers import get_raw_data
+from page_flip_recognition.training_components import NUM_OUTPUTS
 
 
 def _augmentation(transform: type[A.BasicTransform], **params: object) -> PipelineStage:
@@ -39,9 +40,12 @@ DATA_PIPELINE = DataPipeline(
 )
 BUILT_PIPELINE = DATA_PIPELINE.build()
 IMAGE_SHAPE = BUILT_PIPELINE.output_shape
-# What every Architecture is built from: the Data Pipeline's computed output
-# shape. The Architecture saves it as plain values in its checkpoint.
-ARCHITECTURE_INPUT = {"input_shape": IMAGE_SHAPE}
+# What every Architecture is built from: the Data Pipeline's computed
+# per-example tensor shape, (channels, height, width), and one Flip logit out.
+ARCHITECTURE_INPUT = {
+    "input_shape": IMAGE_SHAPE.tensor_shape,
+    "num_outputs": NUM_OUTPUTS,
+}
 
 
 class PageFlipDataModule(L.LightningDataModule):

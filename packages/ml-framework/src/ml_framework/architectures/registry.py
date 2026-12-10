@@ -1,9 +1,10 @@
 """The registry of Architectures, by name, for Experiment declarations to choose from.
 
 `@register_architecture` on an Architecture class adds it. A decorator runs only
-when its module is imported, so `load_architectures(package)` imports every
-module of the package it is given first, and `unregistered_architectures(package)`
-finds any Architecture defined there whose decorator was forgotten.
+when its module is imported, so `load_architectures(package)` first imports
+every module of the ML Framework's Architectures and of a Project's `package`.
+`unregistered_architectures(package)` finds any Architecture defined in a
+package whose decorator was forgotten.
 """
 
 import importlib
@@ -23,12 +24,22 @@ class DuplicateArchitectureError(ValueError):
 def register_architecture[A: type[Architecture]](cls: A) -> A:
     """Add an Architecture to the registry under its `name`, and return it.
 
-    Raise DuplicateArchitectureError if another class already has that name.
+    Raise TypeError if it lacks a required declaration, ValueError if its
+    Search Space bounds a name it does not take (a typo, most likely), and
+    DuplicateArchitectureError if another class already has that name.
     """
-    for attribute in ("name", "unit", "search_space"):
+    for attribute in Architecture.required_declarations():
         if not hasattr(cls, attribute):
             msg = f"{cls.__qualname__} must declare `{attribute}` to be registered"
             raise TypeError(msg)
+    unknown = set(cls.search_space) - cls.accepted_hyperparameters()
+    if unknown:
+        msg = (
+            f"{cls.__qualname__}'s Search Space bounds {sorted(unknown)}, which are "
+            f"neither its hyperparameters {sorted(cls.network_defaults())} nor "
+            f"training keys {sorted(cls.training_keys)}"
+        )
+        raise ValueError(msg)
     existing = ARCHITECTURES.get(cls.name)
     if existing is not None and existing is not cls:
         msg = (
@@ -54,13 +65,21 @@ def _modules(package: ModuleType) -> list[ModuleType]:
     ]
 
 
-def load_architectures(package: ModuleType) -> dict[str, type[Architecture]]:
-    """Import every module of `package` and return the registry, by name.
+def load_architectures(
+    package: ModuleType | None = None,
+) -> dict[str, type[Architecture]]:
+    """Import every module of the ML Framework's Architectures and of `package`.
 
-    Importing runs each module's `@register_architecture`, so an Architecture in
-    a module nothing else imports is registered too.
+    A Project with Architectures of its own passes its package. Importing runs
+    each module's `@register_architecture`, so an Architecture in a module
+    nothing else imports is registered too, and the result does not depend on
+    what was imported before. Return the registry, by name.
     """
-    _modules(package)
+    import ml_framework.architectures  # noqa: PLC0415 (this module's own package)
+
+    _modules(ml_framework.architectures)
+    if package is not None:
+        _modules(package)
     return dict(ARCHITECTURES)
 
 

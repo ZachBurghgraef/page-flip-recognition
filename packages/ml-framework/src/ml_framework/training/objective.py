@@ -7,13 +7,15 @@ import lightning as L
 import optuna
 
 from ml_framework.architectures import Architecture
+from ml_framework.training.components import TrainingComponents
 from ml_framework.training.train import train_model
 
 
 def build_objective(
     base_config: dict[str, Any],
     data_module: type[L.LightningDataModule],
-    model: type[Architecture],
+    architecture: type[Architecture],
+    components: TrainingComponents,
 ) -> Callable[[optuna.Trial], float]:
     """Return an objective that trains one Trial and returns its best val_loss.
 
@@ -21,12 +23,13 @@ def build_objective(
     """
 
     def objective(trial: optuna.Trial) -> float:
-        config = {**base_config, **model.search_space.suggest(trial)}
+        config = {**base_config, **architecture.search_space.suggest(trial)}
 
         score, checkpoint_path, mlflow_run_id = train_model(
             config=config,
             data_module=data_module,
-            model=model,
+            architecture=architecture,
+            components=components,
             run_name=f"trial-{trial.number}",
         )
 

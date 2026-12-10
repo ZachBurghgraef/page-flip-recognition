@@ -1,10 +1,11 @@
 """Architectures: network families a Study can tune, and the registry of them.
 
-Adding an Architecture takes a new module in a package of Architectures and
-`@register_architecture` on its class; `load_architectures(package)` finds it.
+An Architecture is built from a per-example input shape and a number of
+outputs; the Project injects how it is trained. Adding one takes a new module
+and `@register_architecture` on its class; `load_architectures()` finds it.
 """
 
-from ml_framework.architectures.base import Architecture
+from ml_framework.architectures.base import TRAINING_KEYS, Architecture
 from ml_framework.architectures.registry import (
     ARCHITECTURES,
     DuplicateArchitectureError,
@@ -16,6 +17,7 @@ from ml_framework.architectures.search_space import Choice, FloatRange, SearchSp
 
 __all__ = [
     "ARCHITECTURES",
+    "TRAINING_KEYS",
     "Architecture",
     "Choice",
     "DuplicateArchitectureError",

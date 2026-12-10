@@ -2,6 +2,7 @@
 
 import importlib
 import pathlib
+import subprocess
 import sys
 import textwrap
 
@@ -20,7 +21,6 @@ from ml_framework.architectures import (
     unregistered_architectures,
 )
 from ml_framework.architectures.baseline_cnn import BaselineCNN
-from ml_framework.pipelines import ImageShape
 from ml_framework.profile import Unit
 
 FAKE_PACKAGE = "fake_architectures"
@@ -39,11 +39,12 @@ from ml_framework.profile import Unit
 class {cls}(Architecture):
     name = "{name}"
     unit = Unit.ITEM
+    input_rank = 1
     search_space = SearchSpace(width=Choice([2]))
 
-    def build_network(self, input_shape, width=2):
-        size = input_shape.height * input_shape.width * int(input_shape.channels)
-        return nn.Sequential(nn.Flatten(), nn.Linear(size, width), nn.Linear(width, 1))
+    def build_network(self, input_shape, num_outputs, width=2):
+        hidden = nn.Linear(input_shape[0], width)
+        return nn.Sequential(hidden, nn.Linear(width, num_outputs))
 """
 
 
@@ -82,11 +83,13 @@ def _write(path: pathlib.Path, source: str) -> None:
 def _tiny_class(name: str) -> type[Architecture]:
     class Tiny(Architecture):
         unit = Unit.ITEM
-        search_space = SearchSpace(width=Choice([2]))
+        input_rank = 1
+        search_space = SearchSpace(width=Choice([2]), learning_rate=Choice([0.1]))
 
-        def build_network(self, input_shape: ImageShape, width: int = 2) -> nn.Module:
-            size = input_shape.height * input_shape.width
-            return nn.Sequential(nn.Flatten(), nn.Linear(size, width))
+        def build_network(
+            self, input_shape: tuple[int, ...], num_outputs: int, width: int = 2
+        ) -> nn.Module:
+            return nn.Linear(input_shape[0] * width, num_outputs)
 
     Tiny.name = name
     return Tiny
@@ -119,8 +122,18 @@ def test_registering_the_same_class_twice_is_harmless(empty_registry: dict) -> N
 
 
 @pytest.mark.usefixtures("empty_registry")
+def test_a_search_space_naming_something_it_does_not_take_is_refused() -> None:
+    """A typo in a Search Space key fails at registration, naming the key."""
+    tiny = _tiny_class("tiny")
+    tiny.search_space = SearchSpace(widht=Choice([2]))
+
+    with pytest.raises(ValueError, match="widht"):
+        register_architecture(tiny)
+
+
+@pytest.mark.usefixtures("empty_registry")
 def test_a_class_without_a_search_space_cannot_register() -> None:
-    """Each of name, Unit and Search Space must be declared to register."""
+    """Each required declaration, such as the Search Space, must be there."""
     tiny = _tiny_class("tiny")
     del tiny.search_space
 
@@ -143,7 +156,7 @@ def test_the_loader_registers_modules_nothing_imported(
     )
     package = importlib.import_module(FAKE_PACKAGE)
 
-    assert set(load_architectures(package)) == {"first", "second"}
+    assert {"first", "second"} <= set(load_architectures(package))
 
 
 @pytest.mark.usefixtures("empty_registry")
@@ -186,8 +199,22 @@ def test_every_framework_architecture_is_registered() -> None:
     assert unregistered_architectures(ml_framework.architectures) == []
 
 
+def test_loading_finds_the_frameworks_architectures_in_a_fresh_interpreter() -> None:
+    """Nothing imported beforehand: load_architectures() still finds BaselineCNN."""
+    code = (
+        "from ml_framework.architectures import load_architectures; "
+        "print(sorted(load_architectures()))"
+    )
+
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+
+    assert "'baseline_cnn'" in result.stdout
+
+
 def test_the_framework_registry_holds_baseline_cnn() -> None:
     """Loading the ML Framework's Architectures finds BaselineCNN by its name."""
-    found = load_architectures(ml_framework.architectures)
+    found = load_architectures()
 
     assert found["baseline_cnn"] is BaselineCNN

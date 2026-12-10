@@ -41,6 +41,14 @@ class ImageShape:
         """Read a plain channel count as Channels, refusing any other count."""
         object.__setattr__(self, "channels", Channels(self.channels))
 
+    @property
+    def tensor_shape(self) -> tuple[int, int, int]:
+        """Return the per-example tensor shape, (channels, height, width).
+
+        This is the `input_shape` an Architecture is built from.
+        """
+        return (int(self.channels), self.height, self.width)
+
 
 class StageKind(enum.StrEnum):
     """What a Pipeline Stage does, which decides where it runs and what it may do.
