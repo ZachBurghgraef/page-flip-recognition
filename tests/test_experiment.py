@@ -8,13 +8,16 @@ and `check` through page-flip's classes and outputs on a noise variant.
 
 import json
 import pathlib
+import shutil
 
+import optuna
 import pytest
 from ml_framework.architectures import ARCHITECTURES
 from ml_framework.experiments import CheckResult, ExperimentDeclaration
 from ml_framework.profile import Unit
 from ml_framework.project_store import ProjectStore
 from ml_framework.testing import write_noise_images
+from mlflow import MlflowClient
 from pydantic import ValidationError
 
 from page_flip_recognition import paths
@@ -27,7 +30,9 @@ from page_flip_recognition.experiment import (
     check,
     load,
     main,
+    run_options,
 )
+from page_flip_recognition.training_components import TRAINING_COMPONENTS
 
 EXPERIMENTS = sorted((paths.REPO_ROOT / "experiments").glob("*.py"))
 EXAMPLE = paths.REPO_ROOT / "experiments" / "frame_grouped_baseline_cnn.py"
@@ -198,3 +203,69 @@ def test_a_base_declaration_is_accepted_by_check(
     )
 
     assert result.output_shape == (2, 1)
+
+
+def test_the_run_command_runs_a_study_and_registers_its_candidate(
+    frame_grouped: tuple[ProjectStore, pathlib.Path, str],
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`python -m page_flip_recognition.experiment run FILE`, with page-flip's options.
+
+    Shrunk to one Trial of one epoch on 16x16 Frames, so it runs on CPU.
+    """
+    store, item_store, run_id = frame_grouped
+    declared = load(EXAMPLE).model_dump(mode="json") | {
+        "dataset_run_id": run_id,
+        "study": {"n_trials": 1, "objective": "f1", "direction": "maximize"},
+        "training": {"max_epochs": 1, "early_stopping_patience": 1},
+        "data_pipeline": {
+            "stages": [
+                {"stage": "image_source"},
+                {"stage": "grayscale"},
+                {"stage": "resize", "height": 16, "width": 16},
+                {"stage": "normalize", "mean": 0.5, "std": 0.5},
+            ]
+        },
+    }
+    path = tmp_path / "noise.py"
+    path.write_text(
+        "from page_flip_recognition.experiment import Experiment\n"
+        f"EXPERIMENT = Experiment.model_validate({declared!r})\n"
+    )
+    project_store = ProjectStore(tmp_path / "run-store")
+    shutil.copytree(store.root, project_store.root)
+
+    main(
+        [
+            "run",
+            str(path),
+            "--project-store-root",
+            str(project_store.root),
+            "--item-store-root",
+            str(item_store),
+        ]
+    )
+
+    summary = capsys.readouterr().out.splitlines()[-1]  # after Lightning's progress
+    assert summary.startswith(f"{path}: Candidate is Trial 0 (run ")
+    assert "95% interval [" in summary
+    client = MlflowClient(tracking_uri=project_store.tracking_uri)
+    [version] = client.search_model_versions(f"name = '{declared['name']}'")
+    assert version.tags["candidate"] == "true"
+    trial = client.get_run(version.run_id)
+    assert (
+        trial.data.tags["mlflow.source.git.commit"]
+        == (run_options().source_tags["mlflow.source.git.commit"])
+    )
+    assert trial.data.params["training_components_hash"] == (TRAINING_COMPONENTS.hash())
+
+
+def test_page_flips_run_options_are_its_own_choices() -> None:
+    """Seeded, median-pruned, a 95% interval over 1000 Recording resamples."""
+    options = run_options()
+
+    assert options.seed == 0
+    assert isinstance(options.pruner, optuna.pruners.MedianPruner)
+    assert (options.bootstrap.resamples, options.bootstrap.confidence) == (1000, 0.95)
+    assert len(options.source_tags["mlflow.source.git.commit"]) == 40  # noqa: PLR2004

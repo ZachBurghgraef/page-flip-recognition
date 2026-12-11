@@ -1,6 +1,7 @@
-"""page-flip's Experiment declarations, and the commands to check them.
+"""page-flip's Experiment declarations, and the commands to check and run them.
 
     uv run python -m page_flip_recognition.experiment check FILE...
+    uv run python -m page_flip_recognition.experiment run FILE
     uv run python -m page_flip_recognition.experiment schema
 
 Each file under `experiments/` binds one `Experiment` to `EXPERIMENT`
@@ -8,7 +9,9 @@ Each file under `experiments/` binds one `Experiment` to `EXPERIMENT`
 page-flip's name, the Architectures `load_architectures` registers, and a
 `Study` whose objective and additional metrics are page-flip's metrics.
 `check` passes one real batch of a declared Experiment forward, using
-page-flip's stores, classes and number of outputs. `schema` prints the JSON
+page-flip's stores, classes and number of outputs. `run` runs its Study in
+page-flip's Project store and registers its Candidate (ADR 0003), with
+page-flip's Training Components and `RUN_OPTIONS`. `schema` prints the JSON
 Schema a web client can build declarations from.
 """
 
@@ -19,16 +22,22 @@ import sys
 from collections.abc import Sequence
 from typing import Literal
 
+import optuna
 from ml_framework.architectures import load_architectures
 from ml_framework.experiments import (
+    Bootstrap,
     CheckResult,
     ExperimentDeclaration,
+    RunOptions,
+    StudyResult,
     StudySettings,
     architecture_choice,
     load_declaration,
     metric_choice,
+    source_tags,
 )
 from ml_framework.experiments import check as check_experiment
+from ml_framework.experiments import run as run_experiment
 from ml_framework.project_store import ProjectStore
 
 from page_flip_recognition import paths
@@ -60,6 +69,21 @@ class Experiment(ExperimentDeclaration):
 PROJECT = Experiment.model_fields["project"].default
 
 
+def run_options() -> RunOptions:
+    """Return how page-flip runs a Study: page-flip's choices, not the Framework's.
+
+    Seeded at 0; Optuna's median pruner; four loader workers; a 95% interval
+    from 1000 resamples of whole Recordings; and the repo's git commit.
+    """
+    return RunOptions(
+        num_workers=4,
+        seed=0,
+        pruner=optuna.pruners.MedianPruner(),
+        bootstrap=Bootstrap(resamples=1000, confidence=0.95, seed=0),
+        source_tags=source_tags(paths.REPO_ROOT),
+    )
+
+
 def check(
     declaration: ExperimentDeclaration,
     *,
@@ -80,6 +104,29 @@ def check(
     )
 
 
+def run(
+    declaration: ExperimentDeclaration,
+    *,
+    store: ProjectStore | None = None,
+    item_store_root: pathlib.Path = paths.ITEM_STORE_ROOT,
+    options: RunOptions | None = None,
+) -> StudyResult:
+    """Run `declaration`'s Study in page-flip's stores and register its Candidate.
+
+    `store` is page-flip's Project store unless given, and `options`
+    `run_options()`. Raises as `ml_framework.experiments.run` does.
+    """
+    return run_experiment(
+        declaration,
+        store=store or ProjectStore(paths.PROJECT_STORE_ROOT),
+        item_store_root=item_store_root,
+        classes=CLASSES,
+        num_outputs=NUM_OUTPUTS,
+        components=TRAINING_COMPONENTS,
+        options=options or run_options(),
+    )
+
+
 def load(path: pathlib.Path) -> ExperimentDeclaration:
     """Run a declaration file and return its `EXPERIMENT`, a page-flip Experiment.
 
@@ -95,17 +142,20 @@ def load(path: pathlib.Path) -> ExperimentDeclaration:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Check declaration files, or print the JSON Schema."""
+    """Check or run declaration files, or print the JSON Schema."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     check_command = commands.add_parser("check", help="pass one real batch forward")
     check_command.add_argument("files", type=pathlib.Path, nargs="+")
-    check_command.add_argument(
-        "--project-store-root", type=pathlib.Path, default=paths.PROJECT_STORE_ROOT
-    )
-    check_command.add_argument(
-        "--item-store-root", type=pathlib.Path, default=paths.ITEM_STORE_ROOT
-    )
+    run_command = commands.add_parser("run", help="run the Study")
+    run_command.add_argument("file", type=pathlib.Path)
+    for command in (check_command, run_command):
+        command.add_argument(
+            "--project-store-root", type=pathlib.Path, default=paths.PROJECT_STORE_ROOT
+        )
+        command.add_argument(
+            "--item-store-root", type=pathlib.Path, default=paths.ITEM_STORE_ROOT
+        )
     commands.add_parser("schema", help="print the declarations' JSON Schema")
     args = parser.parse_args(argv)
 
@@ -113,6 +163,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         sys.stdout.write(json.dumps(Experiment.model_json_schema(), indent=2) + "\n")
         return
     store = ProjectStore(args.project_store_root)
+    if args.command == "run":
+        result = run(load(args.file), store=store, item_store_root=args.item_store_root)
+        interval = result.test_interval
+        sys.stdout.write(
+            f"{args.file}: Candidate is Trial {result.candidate_trial} "
+            f"(run {result.candidate_run_id}, model version {result.model_version}); "
+            f"Test set objective {interval.estimate:.4f}, "
+            f"{interval.confidence:.0%} interval [{interval.low:.4f}, "
+            f"{interval.high:.4f}]\n"
+        )
+        return
     for path in args.files:
         result = check(load(path), store=store, item_store_root=args.item_store_root)
         sys.stdout.write(

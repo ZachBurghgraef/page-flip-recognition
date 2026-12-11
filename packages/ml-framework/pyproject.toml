@@ -11,6 +11,7 @@ dependencies = [
     "numpy>=2.5.4",
     "opencv-python-headless>=5.0.0.93",
     "optuna>=5.1.0",
+    "optuna-integration>=5.1.0",
     "pandas>=3.1.1",
     "pillow>=13.0.0",
     "pydantic>=2.14.3",

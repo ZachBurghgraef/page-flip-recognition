@@ -314,7 +314,7 @@ class DatasetVariant:
         digest = self.manifest_hash
         manifest_path = _store_manifest(self._manifest, store.variants, digest)
         client = MlflowClient(tracking_uri=store.tracking_uri)
-        experiment_id = _datasets_experiment(client, store)
+        experiment_id = store.experiment_id(client, DATASETS_EXPERIMENT)
         run_id = _existing_run(client, experiment_id, digest, self.variant_hash)
         if run_id is None:
             run_id = self._log(client, experiment_id, manifest_path, digest)
@@ -357,26 +357,38 @@ class DatasetVariant:
                 run_id, self._profile.model_dump(mode="json"), PROFILE_ARTIFACT
             )
             client.log_dict(run_id, self._description(), SPEC_ARTIFACT)
-            dataset = mlflow.data.from_pandas(
-                self._manifest,
-                source=str(manifest_path.resolve()),
-                name=self._spec.name,
-                digest=self.digest,
-            )
             client.log_inputs(
-                run_id,
-                datasets=[
-                    DatasetInput(
-                        Dataset(**dataset.to_dict()),
-                        tags=[InputTag("mlflow.data.context", "finalized")],
-                    )
-                ],
+                run_id, datasets=[self._dataset_input(manifest_path, "finalized")]
             )
         except BaseException:
             client.set_terminated(run_id, status="FAILED")
             raise
         client.set_terminated(run_id)
         return run_id
+
+    def dataset_input(self, context: str) -> DatasetInput:
+        """Return this finalized variant as an MLflow dataset input for a run.
+
+        Its digest is `digest`, the Manifest hash, so `datasets.digest` finds
+        every run that used this exact Manifest; `context` says how the run
+        used it, such as `finalized` or `training`.
+        """
+        if not self._finalized or self._manifest_path is None:
+            msg = "Only a finalized Dataset Variant is logged as a run's input"
+            raise FinalizedVariantError(msg)
+        return self._dataset_input(self._manifest_path, context)
+
+    def _dataset_input(self, manifest_path: pathlib.Path, context: str) -> DatasetInput:
+        dataset = mlflow.data.from_pandas(
+            self._manifest,
+            source=str(manifest_path.resolve()),
+            name=self._spec.name,
+            digest=self.digest,
+        )
+        return DatasetInput(
+            Dataset(**dataset.to_dict()),
+            tags=[InputTag("mlflow.data.context", context)],
+        )
 
     def torch_dataset(
         self,
@@ -494,16 +506,6 @@ def _store_manifest(
     csv = manifest.to_csv(index=False, lineterminator="\n")
     write_durably(target, csv.encode("utf-8"))
     return target
-
-
-def _datasets_experiment(client: MlflowClient, store: ProjectStore) -> str:
-    """Return the ID of the store's `datasets` experiment, creating it if needed."""
-    experiment = client.get_experiment_by_name(DATASETS_EXPERIMENT)
-    if experiment is not None:
-        return experiment.experiment_id
-    return client.create_experiment(
-        DATASETS_EXPERIMENT, artifact_location=store.artifacts.resolve().as_uri()
-    )
 
 
 def _existing_run(

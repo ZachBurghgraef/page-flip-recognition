@@ -1,1 +1,1 @@
-"""Training a model and running a Study over Trials."""
+"""Training: the loss, optimizer and metric set a Project injects."""
