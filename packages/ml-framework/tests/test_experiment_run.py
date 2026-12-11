@@ -251,7 +251,7 @@ def test_the_best_trial_is_registered_as_the_candidate(
     [version] = client.search_model_versions("name = 'noise-baseline'")
     assert version.tags["candidate"] == "true"
     assert version.run_id == result.candidate_run_id
-    assert version.version == result.model_version
+    assert str(version.version) == result.model_version
     candidate = client.get_run(result.candidate_run_id)
     assert candidate.data.tags["candidate"] == "true"
     assert {a.path for a in client.list_artifacts(result.candidate_run_id)} >= {
@@ -426,3 +426,46 @@ def test_source_tags_name_the_commit_and_whether_the_tree_changed(
     }
     (tmp_path / "file").write_text("two")
     assert source_tags(tmp_path)["git_dirty"] == "true"
+
+
+def test_a_second_study_of_the_experiment_adds_a_candidate_version(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The registered model is the Experiment's; each Study adds one version."""
+    stores = _finalize(tmp_path)
+    declaration = _declare(
+        stores[2].run_id or "",
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
+    )
+
+    first = _run(stores, declaration)
+    second = _run(stores, declaration)
+
+    assert (first.model_version, second.model_version) == ("1", "2")
+    assert first.study_run_id != second.study_run_id
+
+
+def test_a_variant_with_an_empty_set_is_refused_before_any_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty Validation set could score no Trial; nothing is logged."""
+    stores = _finalize(tmp_path)
+    serve = DatasetVariant.torch_dataset
+
+    def no_validation_set(
+        variant: DatasetVariant,
+        set_name: SetName,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> object:
+        dataset = serve(variant, set_name, **kwargs)
+        if set_name is SetName.VALIDATION:
+            dataset.image_paths, dataset.labels = [], []
+        return dataset
+
+    monkeypatch.setattr(DatasetVariant, "torch_dataset", no_validation_set)
+
+    with pytest.raises(ValueError, match=r"empty sets: \['validation'\]"):
+        _run(stores, _declare(stores[2].run_id or "", check=False))
+
+    client = MlflowClient(tracking_uri=stores[0].tracking_uri)
+    assert client.get_experiment_by_name("noise-baseline") is None

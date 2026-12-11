@@ -503,7 +503,7 @@ def _promote(
         candidate_run_id=run_id,
         candidate_trial=best.number,
         candidate_checkpoint=checkpoint,
-        model_version=version.version,
+        model_version=str(version.version),
         test_metrics=metrics,
         test_interval=interval,
     )
