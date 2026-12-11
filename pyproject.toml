@@ -80,6 +80,9 @@ ignore = [
     "S101",   # pytest is built on bare `assert`
     "INP001", # tests/ is not a package
 ]
+"experiments/**" = [
+    "INP001", # declaration files run by path (ADR 0004), not a package
+]
 ".github/scripts/**" = [
     "INP001", # standalone scripts, not a package
     "T201",   # printing is the script's output

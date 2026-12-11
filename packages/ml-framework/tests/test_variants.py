@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 import torch
 from mlflow import MlflowClient
+from pydantic import ValidationError
 
 from ml_framework.item_store import MissingItemError, store_item
 from ml_framework.manifest import manifest_hash
@@ -46,6 +47,11 @@ SIXTY_TWENTY_TWENTY = SplitStrategy(
         SetName.VALIDATION: Fraction(2, 10),
         SetName.TEST: Fraction(2, 10),
     },
+)
+# With a Holdout as the Test set, 70/10/20's Training:Validation.
+SEVENTY_TEN = SplitStrategy(
+    name="70:10",
+    shares={SetName.TRAINING: Fraction(7, 8), SetName.VALIDATION: Fraction(1, 8)},
 )
 POLICY = ProfilePolicy(
     split_strategies=(SEVENTY_TEN_TWENTY, SIXTY_TWENTY_TWENTY),
@@ -97,11 +103,15 @@ def _draft(
     policy: ProfilePolicy = POLICY,
     **overrides: object,
 ) -> DatasetVariant:
-    """Draft a 70/10/20 Item-unit variant, with `overrides` to its spec."""
+    """Draft a 70/10/20 Item-unit variant, with `overrides` to its spec.
+
+    With a Holdout, the Strategy is 70:10 of the remaining Waves.
+    """
+    holdout = overrides.get("holdout") is not None
     spec: dict = {
         "name": "grouped",
         "unit": Unit.ITEM,
-        "strategy": SEVENTY_TEN_TWENTY,
+        "strategy": SEVENTY_TEN if holdout else SEVENTY_TEN_TWENTY,
         "seed": 0,
     }
     return DatasetVariant(
@@ -174,7 +184,9 @@ def test_finalizing_logs_one_dataset_run(
     assert tags["leaking"] == "true"
     assert tags["imbalanced"] == "false"
     assert tags["viable/70/10/20"] == "true"
-    assert run.data.params["split_strategy"] == "70/10/20"
+    assert tags["recommended_split"] == "70:10"  # its Holdout is the Test set
+    assert tags["recommended_k"] == "8"
+    assert run.data.params["split_strategy"] == "70:10"
     assert run.data.params["holdout"] == "late"
     assert run.data.params["allow_leaking"] == "true"
     assert run.data.params["seed"] == "0"
@@ -383,7 +395,7 @@ def test_a_refused_change_leaves_the_draft_as_it_was(
     before = variant.manifest
 
     with pytest.raises(LeakingSplitError):
-        variant.change(holdout=["late"])
+        variant.change(holdout=["late"], strategy=SEVENTY_TEN)
 
     pd.testing.assert_frame_equal(variant.manifest, before)
     assert variant.spec.holdout is None
@@ -470,3 +482,71 @@ def test_a_finalized_variants_profile_and_spec_cannot_be_edited_in_place(
 
     assert variant.profile.class_balance["a"] == pytest.approx(0.5)
     assert variant.spec.strategy.shares[SetName.TEST] == Fraction(1, 5)
+
+
+@pytest.mark.parametrize(
+    ("strategy", "holdout", "problem"),
+    [
+        (SEVENTY_TEN, None, "'70:10' has no Test share and no Holdout is named"),
+        (
+            SEVENTY_TEN_TWENTY,
+            ("late",),
+            r"'70/10/20' has a Test share of 1/5, but the Holdout \['late'\]",
+        ),
+        (SEVENTY_TEN, (), "A Holdout must name at least one Wave"),
+        (
+            SplitStrategy(
+                name="lopsided",
+                shares={
+                    SetName.VALIDATION: Fraction(1, 2),
+                    SetName.TEST: Fraction(1, 2),
+                },
+            ),
+            None,
+            "'lopsided' has no Training share",
+        ),
+    ],
+)
+def test_a_split_needs_training_and_exactly_one_test_set(
+    strategy: SplitStrategy, holdout: tuple[str, ...] | None, problem: str
+) -> None:
+    """A Test share or a Holdout, never neither or both, so nothing is ignored."""
+    with pytest.raises(ValidationError, match=problem):
+        VariantSpec(
+            name="bad", unit=Unit.ITEM, strategy=strategy, seed=0, holdout=holdout
+        )
+
+
+def test_a_holdout_variant_shares_the_remaining_waves_and_is_advised_70_10(
+    source_manifest: pd.DataFrame,
+) -> None:
+    """The Holdout is the Test set; 7/8 and 1/8 of the rest; k from 7:1 alone."""
+    variant = _draft(source_manifest, holdout=["late"], allow_leaking=True)
+
+    manifest = variant.manifest
+    assert ((manifest["set"] == "test") == (manifest["wave"] == "late")).all()
+    assert variant.recommendation == {
+        "recommended_split": "70:10",
+        "recommended_k": "8",
+    }
+
+
+def test_a_variant_finalized_under_older_rules_still_loads(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """A 70/10/20 Strategy with a Holdout, as finalized before the rule, reads back."""
+    old = VariantSpec.from_store(
+        {
+            "name": "old-holdout",
+            "unit": "item",
+            "strategy": SEVENTY_TEN_TWENTY.model_dump(),
+            "seed": 0,
+            "holdout": ["late"],
+            "allow_leaking": True,
+        }
+    )
+    run_id = DatasetVariant(source_manifest, old, policy=POLICY).finalize(
+        store, item_store
+    )
+
+    assert load_variant(store, run_id).spec == old
