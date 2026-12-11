@@ -6,6 +6,7 @@ from typing import Any
 
 import pandas as pd
 import pytest
+import torch
 from mlflow import MlflowClient
 from torch import nn
 
@@ -31,6 +32,7 @@ from ml_framework.experiments import (
     TrainingSettings,
     VariantMismatchError,
     check,
+    pass_forward,
 )
 from ml_framework.item_store import store_item
 from ml_framework.profile import SetName, SplitStrategy, Unit
@@ -272,3 +274,29 @@ def test_check_builds_within_the_narrowed_search_space(
     result = _check(stores, _declare(run_id, ChannelsNet.name, search_space=narrowed))
 
     assert result.output_shape == (2, 1)
+
+
+def test_pass_forward_needs_no_dataset_variant() -> None:
+    """Any batch of the pipeline's shape: the step `check` ends with, alone."""
+    result = pass_forward(
+        ARCHITECTURES["baseline_cnn"],
+        torch.zeros(3, 1, 16, 16),
+        input_shape=(1, 16, 16),
+        num_outputs=2,
+        hyperparameters={"hidden_size": 32},
+    )
+
+    assert result == CheckResult(
+        input_shape=(1, 16, 16), batch_shape=(3, 1, 16, 16), output_shape=(3, 2)
+    )
+
+
+def test_pass_forward_refuses_a_batch_of_another_shape() -> None:
+    """Examples that aren't the declared input shape fail before the forward pass."""
+    with pytest.raises(CheckError, match=r"as \(1, 8, 8\) per example, not"):
+        pass_forward(
+            ARCHITECTURES["baseline_cnn"],
+            torch.zeros(2, 1, 8, 8),
+            input_shape=(1, 16, 16),
+            num_outputs=1,
+        )

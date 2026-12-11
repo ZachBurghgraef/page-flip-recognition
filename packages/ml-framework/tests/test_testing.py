@@ -1,14 +1,17 @@
-"""Test helpers: noise-image trees of any size and layout, and file snapshots."""
+"""Test helpers: noise-image trees, file snapshots and Search Space samples."""
 
 import os
 import pathlib
 
+import pytest
 from PIL import Image
 
+from ml_framework.architectures import Choice, FloatRange, SearchSpace
 from ml_framework.testing import (
     paths_per_folder,
     quarantine_path,
     quarantined_contents,
+    sample_search_space,
     snapshot_files,
     stored_path,
     tamper,
@@ -127,3 +130,26 @@ def test_quarantined_contents_lists_every_bad_copy_in_name_order(
         b"copy 5",
         b"copy 6",
     ]
+
+
+SPACE = SearchSpace(
+    learning_rate=FloatRange(1e-5, 1e-2, log=True),
+    width=Choice([32, 64]),
+)
+
+
+def test_sample_search_space_draws_reproducible_points_within_the_bounds() -> None:
+    """Every point names every hyperparameter; the seed fixes the points."""
+    points = sample_search_space(SPACE, n_points=10, seed=3)
+
+    assert len(points) == 10  # noqa: PLR2004
+    assert all(set(point) == {"learning_rate", "width"} for point in points)
+    assert all(1e-5 <= point["learning_rate"] <= 1e-2 for point in points)  # noqa: PLR2004
+    assert {point["width"] for point in points} <= {32, 64}
+    assert sample_search_space(SPACE, n_points=10, seed=3) == points
+
+
+def test_a_choice_a_studys_storage_cannot_keep_fails_sampling() -> None:
+    """Optuna only warns about a list option; sampling for a test raises."""
+    with pytest.raises(UserWarning, match="persistent storage"):
+        sample_search_space(SearchSpace(sizes=Choice([[1, 2], [3]])), n_points=1)
