@@ -7,13 +7,18 @@ from fractions import Fraction
 from typing import Any
 
 import mlflow.artifacts
+import mlflow.pyfunc
+import mlflow.pytorch
+import numpy as np
 import optuna
 import pandas as pd
 import pytest
+import torch
 from mlflow import MlflowClient
 from mlflow.entities import Run
 
 from ml_framework.architectures import load_architectures
+from ml_framework.architectures.baseline_cnn import BaselineCNN
 from ml_framework.experiments import (
     Bootstrap,
     ChoiceBounds,
@@ -63,15 +68,21 @@ SOURCE_TAGS = {"mlflow.source.git.commit": "f" * 40, "git_dirty": "false"}
 
 def _options(**changes: Any) -> RunOptions:  # noqa: ANN401
     return RunOptions(
-        accelerator="cpu",
-        trainer={
-            "enable_progress_bar": False,
-            "enable_model_summary": False,
-            "log_every_n_steps": 1,
-        },
-        bootstrap=Bootstrap(resamples=20),
-        source_tags=SOURCE_TAGS,
-        **changes,
+        **{
+            "seed": 0,
+            "batch_size": 16,
+            "sampler": optuna.samplers.TPESampler(seed=0),
+            "pruner": optuna.pruners.NopPruner(),
+            "bootstrap": Bootstrap(resamples=20, confidence=0.95, seed=0),
+            "source_tags": SOURCE_TAGS,
+            "accelerator": "cpu",
+            "trainer": {
+                "enable_progress_bar": False,
+                "enable_model_summary": False,
+                "log_every_n_steps": 1,
+            },
+            **changes,
+        }
     )
 
 
@@ -255,8 +266,9 @@ def test_the_best_trial_is_registered_as_the_candidate(
     candidate = client.get_run(result.candidate_run_id)
     assert candidate.data.tags["candidate"] == "true"
     assert {a.path for a in client.list_artifacts(result.candidate_run_id)} >= {
-        "candidate"
+        "candidate_checkpoint"
     }
+    assert result.model_uri == f"models:/noise-baseline/{result.model_version}"
     interval = result.test_interval
     assert interval.low <= interval.estimate <= interval.high
     assert interval.estimate == pytest.approx(result.test_metrics["test_f1"])
@@ -403,8 +415,12 @@ def test_a_draft_variant_is_not_logged_as_an_input() -> None:
 def test_source_tags_name_the_commit_and_whether_the_tree_changed(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A git checkout gives its HEAD; any other folder gives no tags."""
-    assert source_tags(tmp_path) == {}
+    """A git checkout gives its HEAD; any other folder warns and says unknown."""
+    with pytest.warns(UserWarning, match="No git commit"):
+        assert source_tags(tmp_path) == {
+            "mlflow.source.git.commit": "unknown",
+            "git_dirty": "unknown",
+        }
 
     def git(*args: str) -> str:
         return subprocess.run(  # noqa: S603
@@ -469,3 +485,103 @@ def test_a_variant_with_an_empty_set_is_refused_before_any_run(
 
     client = MlflowClient(tracking_uri=stores[0].tracking_uri)
     assert client.get_experiment_by_name("noise-baseline") is None
+
+
+def test_the_registered_candidate_loads_as_an_mlflow_model(
+    study: tuple[Any, StudyResult], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through mlflow.pytorch and mlflow.pyfunc, it predicts as the Candidate does."""
+    (store, item_store, variant), result = study
+    built = _declare(variant.run_id).data_pipeline.build().build()
+    test_set = variant.torch_dataset(
+        SetName.TEST,
+        item_store_root=item_store,
+        pipeline=built.evaluation,
+        classes=CLASSES,
+    )
+    batch = torch.stack([test_set[i][0] for i in range(len(test_set))])
+    candidate = BaselineCNN.load_from_checkpoint(
+        result.candidate_checkpoint, map_location="cpu"
+    ).eval()
+    with torch.no_grad():
+        expected = candidate(batch).numpy()
+
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", store.tracking_uri)
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", store.tracking_uri)
+    as_pytorch = mlflow.pytorch.load_model(result.model_uri).eval()
+    as_pyfunc = mlflow.pyfunc.load_model(result.model_uri)
+    with torch.no_grad():
+        from_pytorch = as_pytorch(batch).numpy()
+    from_pyfunc = np.asarray(as_pyfunc.predict(batch.numpy()))
+
+    np.testing.assert_allclose(from_pytorch, expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(from_pyfunc, expected, rtol=1e-5, atol=1e-6)
+    assert as_pyfunc.metadata.get_input_schema() is not None
+
+
+class _PruneTrialOneAtFirstReport(optuna.pruners.BasePruner):
+    def prune(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> bool:
+        """Prune Trial 1 at its first validation, before any checkpoint."""
+        del study
+        return trial.number == 1
+
+
+def test_a_trial_pruned_before_any_checkpoint_is_tagged_as_having_none(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Kept, but nothing was saved: the tag says what is on disk."""
+    stores = _finalize(tmp_path)
+    _run(
+        stores,
+        _declare(stores[2].run_id or ""),
+        _options(pruner=_PruneTrialOneAtFirstReport()),
+    )
+
+    [pruned] = [
+        r
+        for r in _runs(stores[0], "noise-baseline")
+        if r.data.tags.get("trial_state") == "PRUNED"
+    ]
+    folder = pathlib.Path(pruned.data.tags["checkpoint_dir"])
+    assert pruned.data.tags["checkpoints"] == "none"
+    assert not list(folder.glob("*.ckpt"))
+
+
+def test_lag_is_written_every_lag_every_epochs_epochs(tmp_path: pathlib.Path) -> None:
+    """Every second epoch of three: written after epoch 1, not again after 2."""
+    stores = _finalize(tmp_path)
+    declaration = _declare(
+        stores[2].run_id or "",
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
+        training=TrainingSettings(
+            max_epochs=3, early_stopping_patience=5, lag_every_epochs=2
+        ),
+    )
+
+    result = _run(stores, declaration)
+
+    lag = torch.load(
+        result.candidate_checkpoint.parent / "lag.ckpt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert lag["epoch"] == 1
+
+
+@pytest.mark.parametrize(
+    "choice", ["seed", "batch_size", "sampler", "pruner", "bootstrap", "source_tags"]
+)
+def test_every_policy_choice_is_the_projects_to_make(choice: str) -> None:
+    """RunOptions has no default for any of them (ADR 0005)."""
+    fields = {
+        "seed": 0,
+        "batch_size": 16,
+        "sampler": optuna.samplers.RandomSampler(),
+        "pruner": optuna.pruners.NopPruner(),
+        "bootstrap": Bootstrap(resamples=10, confidence=0.9, seed=0),
+        "source_tags": {},
+    }
+    del fields[choice]
+
+    with pytest.raises(TypeError, match=choice):
+        RunOptions(**fields)

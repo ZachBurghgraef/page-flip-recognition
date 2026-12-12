@@ -46,6 +46,7 @@ from ml_framework.profile import (
 )
 from ml_framework.project_store import ProjectStore
 from ml_framework.splits import draw_split
+from ml_framework.tracking import terminating
 from ml_framework.validation_plan import recommendation, split_problems
 
 DATASETS_EXPERIMENT = "datasets"
@@ -344,7 +345,7 @@ class DatasetVariant:
             },
         )
         run_id = run.info.run_id
-        try:
+        with terminating(client, run_id):
             for key, value in _params(self._spec, digest).items():
                 client.log_param(run_id, key, value)
             for key, value in _metrics(self._manifest, self._profile).items():
@@ -360,10 +361,6 @@ class DatasetVariant:
             client.log_inputs(
                 run_id, datasets=[self._dataset_input(manifest_path, "finalized")]
             )
-        except BaseException:
-            client.set_terminated(run_id, status="FAILED")
-            raise
-        client.set_terminated(run_id)
         return run_id
 
     def dataset_input(self, context: str) -> DatasetInput:
@@ -371,7 +368,7 @@ class DatasetVariant:
 
         Its digest is `digest`, the Manifest hash, so `datasets.digest` finds
         every run that used this exact Manifest; `context` says how the run
-        used it, such as `finalized` or `training`.
+        used it, such as `finalized` or `experiment`.
         """
         if not self._finalized or self._manifest_path is None:
             msg = "Only a finalized Dataset Variant is logged as a run's input"

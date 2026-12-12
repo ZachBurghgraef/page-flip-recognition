@@ -72,15 +72,19 @@ PROJECT = Experiment.model_fields["project"].default
 def run_options() -> RunOptions:
     """Return how page-flip runs a Study: page-flip's choices, not the Framework's.
 
-    Seeded at 0; Optuna's median pruner; four loader workers; a 95% interval
-    from 1000 resamples of whole Recordings; and the repo's git commit.
+    Seeded at 0, with Optuna's TPE sampler and median pruner; batches of 32
+    when the Search Space doesn't tune them; four loader workers; a 95%
+    interval from 1000 resamples of whole Recordings; and the repo's git
+    commit.
     """
     return RunOptions(
-        num_workers=4,
         seed=0,
+        batch_size=32,
+        sampler=optuna.samplers.TPESampler(seed=0),
         pruner=optuna.pruners.MedianPruner(),
         bootstrap=Bootstrap(resamples=1000, confidence=0.95, seed=0),
         source_tags=source_tags(paths.REPO_ROOT),
+        num_workers=4,
     )
 
 

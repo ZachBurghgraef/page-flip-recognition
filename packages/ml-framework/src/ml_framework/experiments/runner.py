@@ -13,13 +13,14 @@ hash, the Training Components, the input shape, and the source version the
 Project passes. A Trial also records its point of the Search Space.
 
 When the Study ends, its best Trial is the Candidate. It is scored once on the
-Test set, with a confidence interval that resamples whole Groups, and
-registered in the MLflow Model Registry. Checkpoints of the completed Trials
-that lost are deleted; pruned Trials' stay while the declaration keeps them.
-Every Trial's run record stays.
+Test set, with a confidence interval that resamples whole Groups, logged as
+an MLflow PyTorch model and registered in the Model Registry. Checkpoints of
+the completed Trials that lost are deleted; pruned Trials' stay while the
+declaration keeps them. Every Trial's run record stays.
 
-How the Study runs (accelerator, workers, sampler, pruner, bootstrap, extra
-Trainer settings) is the Project's choice, passed as `RunOptions`.
+How the Study runs (seed, sampler, pruner, bootstrap, source tags,
+accelerator, workers, extra Trainer settings) is the Project's choice,
+passed as `RunOptions`; the Framework sets none of the policy.
 """
 
 import dataclasses
@@ -27,17 +28,22 @@ import json
 import pathlib
 import shutil
 import subprocess
+import tempfile
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import lightning as L
+import mlflow.pytorch
 import numpy as np
 import optuna
 import torch
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import MLFlowLogger
 from mlflow import MlflowClient
+from mlflow.entities.model_registry import ModelVersion
 from mlflow.exceptions import MlflowException
+from mlflow.models import infer_signature
 from mlflow.utils.mlflow_tags import MLFLOW_PARENT_RUN_ID
 from optuna.trial import TrialState
 from optuna_integration import PyTorchLightningPruningCallback
@@ -50,6 +56,7 @@ from ml_framework.manifest import effective_groups
 from ml_framework.pipelines import BuiltPipeline, DataPipeline
 from ml_framework.profile import SetName
 from ml_framework.project_store import ProjectStore
+from ml_framework.tracking import terminating
 from ml_framework.training.components import TrainingComponents
 from ml_framework.variants import DatasetVariant, VariantStoreError, load_variant
 
@@ -60,54 +67,60 @@ INPUT_CONTEXT = "experiment"
 DECLARATION_ARTIFACT = "declaration.json"
 PIPELINE_ARTIFACT = "data_pipeline.json"
 COMPONENTS_ARTIFACT = "training_components.json"
-# Where the Candidate's best checkpoint is logged on its Trial run.
-CANDIDATE_ARTIFACT = "candidate"
+# Where the Candidate is logged on its Trial run: as an MLflow PyTorch model,
+# and its best checkpoint beside it, to train further from.
+CANDIDATE_MODEL = "candidate"
+CANDIDATE_CHECKPOINT_ARTIFACT = "candidate_checkpoint"
 CANDIDATE_TAG = "candidate"
 BEST_CHECKPOINT = "best"
 LAG_CHECKPOINT = "lag"
 GIT_COMMIT_TAG = "mlflow.source.git.commit"
+GIT_DIRTY_TAG = "git_dirty"
+UNKNOWN = "unknown"
 
 
 class NoCandidateError(RuntimeError):
     """No Trial of the Study completed, so the Experiment has no Candidate."""
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class Bootstrap:
     """How the Candidate's Test set interval is drawn (`group_bootstrap`)."""
 
-    resamples: int = 1000
-    confidence: float = 0.95
-    seed: int = 0
+    resamples: int
+    confidence: float
+    seed: int
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class RunOptions:
-    """How a Study runs, as the Project chooses.
+    """How a Study runs: every choice that is policy, the Project makes.
 
     `batch_size` is used when the Search Space doesn't tune it. `seed` seeds
-    each Trial's weights (plus its number) and, with no `sampler`, Optuna's
-    TPE sampler; `pruner` None is Optuna's default. `trainer` holds further
-    Lightning `Trainer` arguments, such as `limit_train_batches`.
-    `source_tags` are set on every run to say which code ran, such as
-    `source_tags(repo)` gives.
+    each Trial's weights (plus its number). `sampler` and `pruner` are
+    Optuna's: a pruner that never prunes is `optuna.pruners.NopPruner()`.
+    `source_tags` are set on every run to say which code ran, as
+    `source_tags(repo)` gives them. `trainer` holds further Lightning
+    `Trainer` arguments, such as `limit_train_batches`.
     """
 
+    seed: int
+    batch_size: int
+    sampler: optuna.samplers.BaseSampler
+    pruner: optuna.pruners.BasePruner
+    bootstrap: Bootstrap
+    source_tags: Mapping[str, str]
     accelerator: str = "auto"
     num_workers: int = 0
-    batch_size: int = 32
-    seed: int = 0
-    sampler: optuna.samplers.BaseSampler | None = None
-    pruner: optuna.pruners.BasePruner | None = None
-    bootstrap: Bootstrap = Bootstrap()
     trainer: Mapping[str, Any] = dataclasses.field(default_factory=dict)
-    source_tags: Mapping[str, str] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
 class StudyResult:
     """What a Study produced: its run, and its Candidate scored on the Test set.
 
+    `model_uri` is the registered version, `models:/<Experiment>/<version>`,
+    which `mlflow.pytorch.load_model` and `mlflow.pyfunc.load_model` load.
     `test_metrics` are the Candidate's, as `test_<metric>`; `test_interval`
     is the declared objective's, with its Group-resampled interval.
     """
@@ -117,6 +130,7 @@ class StudyResult:
     candidate_trial: int
     candidate_checkpoint: pathlib.Path
     model_version: str
+    model_uri: str
     test_metrics: dict[str, float]
     test_interval: ConfidenceInterval
 
@@ -124,14 +138,19 @@ class StudyResult:
 def source_tags(repo: pathlib.Path) -> dict[str, str]:
     """Return the git commit at `repo`, and whether its tree has changes, as tags.
 
-    Empty if `repo` is not a git checkout or git is missing.
+    If `repo` is not a git checkout or git is missing, warn, and tag both as
+    `unknown`: a run is never left without saying which code ran.
     """
     try:
         commit = _git(repo, "rev-parse", "HEAD")
         changes = _git(repo, "status", "--porcelain")
-    except (OSError, subprocess.CalledProcessError):
-        return {}
-    return {GIT_COMMIT_TAG: commit, "git_dirty": str(bool(changes)).lower()}
+    except (OSError, subprocess.CalledProcessError) as error:
+        warnings.warn(
+            f"No git commit for {repo}; runs are tagged {UNKNOWN!r}: {error}",
+            stacklevel=2,
+        )
+        return {GIT_COMMIT_TAG: UNKNOWN, GIT_DIRTY_TAG: UNKNOWN}
+    return {GIT_COMMIT_TAG: commit, GIT_DIRTY_TAG: str(bool(changes)).lower()}
 
 
 def _git(repo: pathlib.Path, *args: str) -> str:
@@ -216,7 +235,7 @@ def run(  # noqa: PLR0913 - each argument is a Project's own choice
     classes: Sequence[str],
     num_outputs: int,
     components: TrainingComponents,
-    options: RunOptions | None = None,
+    options: RunOptions,
 ) -> StudyResult:
     """Run the declared Experiment's Study and return its Candidate.
 
@@ -227,7 +246,6 @@ def run(  # noqa: PLR0913 - each argument is a Project's own choice
     Raise `NoCandidateError` if no Trial completes; the Study run is then
     marked failed, as it is if a Trial raises.
     """
-    options = options or RunOptions()
     if declaration.check:
         check(
             declaration,
@@ -282,14 +300,9 @@ def run(  # noqa: PLR0913 - each argument is a Project's own choice
     study_run_id = client.create_run(
         setting.experiment_id, run_name=f"study-{declaration.name}"
     ).info.run_id
-    try:
+    with terminating(client, study_run_id):
         setting.tag_and_log(study_run_id, STUDY_RUN)
-        result = _run_study(setting, study_run_id)
-    except BaseException:
-        client.set_terminated(study_run_id, status="FAILED")
-        raise
-    client.set_terminated(study_run_id)
-    return result
+        return _run_study(setting, study_run_id)
 
 
 def _run_study(setting: _Setting, study_run_id: str) -> StudyResult:
@@ -301,7 +314,7 @@ def _run_study(setting: _Setting, study_run_id: str) -> StudyResult:
         study_name=study_name,
         storage=setting.store.optuna_storage,
         direction=declaration.study.direction,
-        sampler=options.sampler or optuna.samplers.TPESampler(seed=options.seed),
+        sampler=options.sampler,
         pruner=options.pruner,
     )
     study.optimize(
@@ -328,24 +341,22 @@ def _run_trial(setting: _Setting, study_run_id: str, trial: optuna.Trial) -> flo
     folder = setting.store.checkpoints / study_run_id / f"trial-{trial.number}"
     trial.set_user_attr("mlflow_run_id", run_id)
     trial.set_user_attr("checkpoint_dir", str(folder))
-    try:
-        setting.tag_and_log(run_id, TRIAL_RUN)
-        client.set_tag(run_id, "checkpoint_dir", str(folder))
-        for key, value in hyperparameters.items():
-            client.log_param(run_id, key, value)
-        score = _train(setting, trial, run_id, folder, hyperparameters)
-    except optuna.TrialPruned:
-        # Lightning marks the run failed on the exception; pruning isn't failure.
-        client.set_tag(run_id, "trial_state", TrialState.PRUNED.name)
-        client.set_terminated(run_id)
-        raise
-    except BaseException:
-        client.set_tag(run_id, "trial_state", TrialState.FAIL.name)
-        client.set_terminated(run_id, status="FAILED")
-        raise
-    client.log_metric(run_id, f"best_{setting.monitor}", score)
-    client.set_tag(run_id, "trial_state", TrialState.COMPLETE.name)
-    client.set_terminated(run_id)
+    with terminating(client, run_id, finished_on=(optuna.TrialPruned,)):
+        try:
+            setting.tag_and_log(run_id, TRIAL_RUN)
+            client.set_tag(run_id, "checkpoint_dir", str(folder))
+            for key, value in hyperparameters.items():
+                client.log_param(run_id, key, value)
+            score = _train(setting, trial, run_id, folder, hyperparameters)
+        except optuna.TrialPruned:
+            # Lightning marks the run failed; `terminating` marks it finished.
+            client.set_tag(run_id, "trial_state", TrialState.PRUNED.name)
+            raise
+        except BaseException:
+            client.set_tag(run_id, "trial_state", TrialState.FAIL.name)
+            raise
+        client.log_metric(run_id, f"best_{setting.monitor}", score)
+        client.set_tag(run_id, "trial_state", TrialState.COMPLETE.name)
     return score
 
 
@@ -434,7 +445,8 @@ def _clean_up_checkpoints(
 ) -> None:
     """Delete the checkpoints of completed Trials that lost.
 
-    Pruned Trials' go too, unless the declaration keeps them.
+    Pruned Trials' go too, unless the declaration keeps them. Each Trial run
+    is tagged `checkpoints`: `deleted`, or what is on disk (`_on_disk`).
     """
     keep_pruned = setting.declaration.training.keep_pruned_checkpoints
     for trial in trials:
@@ -443,13 +455,22 @@ def _clean_up_checkpoints(
         deleted = trial.state is TrialState.COMPLETE or (
             trial.state is TrialState.PRUNED and not keep_pruned
         )
+        folder = pathlib.Path(trial.user_attrs["checkpoint_dir"])
         if deleted:
-            shutil.rmtree(trial.user_attrs["checkpoint_dir"], ignore_errors=True)
+            shutil.rmtree(folder, ignore_errors=True)
         setting.client.set_tag(
             trial.user_attrs["mlflow_run_id"],
             "checkpoints",
-            "deleted" if deleted else "kept",
+            "deleted" if deleted else _on_disk(folder),
         )
+
+
+def _on_disk(folder: pathlib.Path) -> str:
+    """Return `kept` if `folder` holds a checkpoint, else `none`.
+
+    A Trial pruned at its first validation is stopped before any is saved.
+    """
+    return "kept" if any(folder.glob("*.ckpt")) else "none"
 
 
 def _promote(
@@ -479,17 +500,11 @@ def _promote(
     client.set_tag(run_id, CANDIDATE_TAG, "true")
     client.set_tag(run_id, "checkpoints", "kept")
 
-    client.log_artifact(run_id, str(checkpoint), CANDIDATE_ARTIFACT)
-    try:
-        client.create_registered_model(declaration.name)
-    except MlflowException as error:
-        if error.error_code != "RESOURCE_ALREADY_EXISTS":
-            raise
-    artifact_uri = client.get_run(run_id).info.artifact_uri
-    version = client.create_model_version(
-        declaration.name,
-        source=f"{artifact_uri}/{CANDIDATE_ARTIFACT}",
-        run_id=run_id,
+    client.log_artifact(run_id, str(checkpoint), CANDIDATE_CHECKPOINT_ARTIFACT)
+    version = _register(
+        setting,
+        run_id,
+        checkpoint,
         tags={
             CANDIDATE_TAG: "true",
             "study_run_id": study_run_id,
@@ -504,8 +519,55 @@ def _promote(
         candidate_trial=best.number,
         candidate_checkpoint=checkpoint,
         model_version=str(version.version),
+        model_uri=f"models:/{declaration.name}/{version.version}",
         test_metrics=metrics,
         test_interval=interval,
+    )
+
+
+def _register(
+    setting: _Setting,
+    run_id: str,
+    checkpoint: pathlib.Path,
+    tags: Mapping[str, str],
+) -> ModelVersion:
+    """Log the Candidate as an MLflow PyTorch model and register it.
+
+    The model predicts only: it is the Architecture rebuilt from
+    `checkpoint` without the Training Components, so loading it needs the
+    ML Framework installed. Its signature and input example come from one
+    real Test set example. The registered model is named after the
+    Experiment; each Study adds a version. It is saved and logged through
+    the client, so MLflow's global tracking and registry URIs are untouched.
+    """
+    architecture = setting.declaration.architecture_class()
+    model = architecture.load_from_checkpoint(checkpoint, map_location="cpu").eval()
+    features, _label = setting.datasets[SetName.TEST][0]
+    example = features.unsqueeze(0).numpy()
+    with torch.no_grad():
+        outputs = model(features.unsqueeze(0)).numpy()
+    client = setting.client
+    with tempfile.TemporaryDirectory() as folder:
+        saved = pathlib.Path(folder) / CANDIDATE_MODEL
+        mlflow.pytorch.save_model(
+            model,
+            saved,
+            signature=infer_signature(example, outputs),
+            input_example=example,
+            # The pickled Architecture takes any batch size; a pt2 export
+            # fixes the example's.
+            serialization_format="pickle",
+        )
+        client.log_artifacts(run_id, str(saved), CANDIDATE_MODEL)
+    name = setting.declaration.name
+    try:
+        client.create_registered_model(name)
+    except MlflowException as error:
+        if error.error_code != "RESOURCE_ALREADY_EXISTS":
+            raise
+    artifact_uri = client.get_run(run_id).info.artifact_uri
+    return client.create_model_version(
+        name, source=f"{artifact_uri}/{CANDIDATE_MODEL}", run_id=run_id, tags=tags
     )
 
 
