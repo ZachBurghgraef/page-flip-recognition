@@ -5,7 +5,12 @@ A Project subclasses `ExperimentDeclaration`, narrowing `architecture` to
 of a declared Experiment forward before anything is trained.
 """
 
-from ml_framework.experiments.check import CheckError, CheckResult, check
+from ml_framework.experiments.check import (
+    CheckError,
+    CheckResult,
+    check,
+    smoke_check,
+)
 from ml_framework.experiments.declaration import (
     DECLARATION_NAME,
     ChoiceBounds,
@@ -51,4 +56,5 @@ __all__ = [
     "check",
     "load_declaration",
     "metric_choice",
+    "smoke_check",
 ]

@@ -159,6 +159,7 @@ def test_the_command_line_prints_each_variants_run(
     assert lines[1].endswith("[recommended_split=70/10/20, recommended_k=8]")
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(
     not SOURCE_DATASET.is_dir(), reason=f"no Source Dataset at {SOURCE_DATASET}"
 )

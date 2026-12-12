@@ -12,6 +12,7 @@ An **Architecture** is a network family (ML Framework glossary). The only contra
    - `search_space`: its default `SearchSpace`. Every key must be either one of its own hyperparameters or one of `training_keys` (`learning_rate`, `weight_decay`, `batch_size`). Registration refuses anything else, which catches typos.
 3. Implement `build_network(self, input_shape, num_outputs, <own hyperparameters with defaults>)` and return an `nn.Module`. Depth and width are hyperparameters. A different family is a different Architecture. Construction runs a blank batch through the network and raises if the output shape is wrong.
 4. Decorate the class with `@register_architecture`.
+5. Check that `Architecture.example_input()` fits it: a random batch of two, 16 along every axis of `input_rank`. If it doesn't, set `example_input_shape` to one example's shape. The Architecture contract (`ml_framework.testing.architectures.assert_architecture_contract`) runs the network on it at its defaults and at sampled points of its Search Space, in both packages' suites, with no test code of its own.
 
 Do not put a loss, optimizer or metrics in the Architecture. The Project injects them as `TrainingComponents` (`ml_framework.training.components`), and page-flip's are in `src/page_flip_recognition/training_components.py`.
 

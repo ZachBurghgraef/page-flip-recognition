@@ -1,4 +1,4 @@
-"""Test helpers: noise-image trees, file snapshots, and Item Store paths and damage.
+"""File helpers: noise-image trees, file snapshots, and Item Store paths and damage.
 
 Noise trees test how a system works without real data; snapshots show what a
 step added, removed or rewrote; `stored_path` and `tamper` find a stored Item

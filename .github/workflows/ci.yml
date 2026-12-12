@@ -73,5 +73,16 @@ jobs:
           uv pip install --index-url https://download.pytorch.org/whl/cpu \
             $(python3 .github/scripts/cuda_packages.py --cpu-pins)
 
+      # The suites run on committed fixtures alone. data/ and outputs/ are
+      # ignored by git, so a clean checkout has neither; fail loudly if a step
+      # above ever creates them, since a test could then pass on local data.
+      - name: Check there is no data/ or outputs/ folder
+        run: |
+          for folder in data outputs; do
+            if [ -e "$folder" ]; then echo "::error::$folder/ exists"; exit 1; fi
+          done
+
+      # Tests marked `integration` need real data or a finalized Dataset
+      # Variant; check() covers those when an Experiment is submitted.
       - name: Run pytest
-        run: uv run --no-sync pytest ${{ matrix.tests }}
+        run: uv run --no-sync pytest -m "not integration" ${{ matrix.tests }}
