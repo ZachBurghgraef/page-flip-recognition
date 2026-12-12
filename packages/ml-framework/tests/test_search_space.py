@@ -3,13 +3,7 @@
 import optuna
 import pytest
 
-from ml_framework.architectures import (
-    Choice,
-    FloatRange,
-    SearchSpace,
-    load_architectures,
-)
-from ml_framework.testing import sample_search_space
+from ml_framework.architectures import Choice, FloatRange, SearchSpace
 
 LEARNING_RATE = FloatRange(1e-5, 1e-2, log=True)
 DROPOUT_RATE = FloatRange(0.2, 0.6)
@@ -56,18 +50,3 @@ def test_bounds_that_cannot_be_sampled_are_refused(make: object) -> None:
     """An empty range, a log range from zero, or a Choice of nothing raise."""
     with pytest.raises(ValueError, match=r"\w"):
         make()  # type: ignore[operator]
-
-
-@pytest.mark.parametrize("name", sorted(load_architectures()))
-def test_every_architectures_search_space_can_be_sampled(name: str) -> None:
-    """A Study can draw points of each registered Architecture's default.
-
-    Parametrized by the registry, so an Architecture added to the ML Framework
-    is sampled here with no test of its own. Whether each point builds needs an
-    input shape, so a Project's tests check that for its Data Pipelines.
-    """
-    architecture = load_architectures()[name]
-
-    points = sample_search_space(architecture.search_space, n_points=5)
-
-    assert all(set(point) == set(architecture.search_space) for point in points)

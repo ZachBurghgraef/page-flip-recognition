@@ -35,6 +35,9 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: needs real data or a finalized Dataset Variant; CI deselects it",
+]
 
 [tool.ruff]
 target-version = "py312"

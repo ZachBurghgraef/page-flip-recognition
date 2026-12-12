@@ -1,39 +1,39 @@
 """`check()`: run an Experiment declaration up to its first forward pass.
 
 Before a Study spends hours training, `check` proves the declaration's pieces
-fit together on real data: it loads the Dataset Variant, checks the
-declaration against it, builds the Data Pipeline and the Architecture, and
-passes one batch of the Training set forward. Nothing is trained or logged.
-`pass_forward` is that last step alone, for a batch from anywhere, such as
-fixture Items in CI.
+fit together on real data: it loads the Dataset Variant and checks the
+declaration against it, then runs `smoke_check` on Items of its Training set.
+`smoke_check` is the data-free core: it builds the Data Pipeline, runs the
+given Items through it, builds the Architecture and passes the batch forward.
+CI runs it on fixture Items. Nothing is trained or logged.
 """
 
 import dataclasses
 import pathlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
 from mlflow.exceptions import MlflowException
-from torch.utils.data import DataLoader
 
-from ml_framework.architectures import Architecture, Choice
+from ml_framework.architectures import Choice
 from ml_framework.experiments.declaration import ExperimentDeclaration
+from ml_framework.pipelines import BuiltPipeline
 from ml_framework.profile import SetName
 from ml_framework.project_store import ProjectStore
 from ml_framework.variants import VariantStoreError, load_variant
 
 
 class CheckError(RuntimeError):
-    """A declaration's Data Pipeline, Architecture or batch failed `check`."""
+    """A declaration's Data Pipeline, Architecture or batch failed `smoke_check`."""
 
 
 @dataclasses.dataclass(frozen=True)
 class CheckResult:
-    """The shapes one real batch had on its way through the Experiment.
+    """The shapes one batch had on its way through the Experiment.
 
     `input_shape` is the Data Pipeline's per-example output, the shape the
-    Architecture was built from; `batch_shape` and `output_shape` are the real
+    Architecture was built from; `batch_shape` and `output_shape` are the
     batch's, in and out. `recommendations` is advice on the validation plan,
     such as a recommended `k`; nothing enforces it.
     """
@@ -44,80 +44,112 @@ class CheckResult:
     recommendations: tuple[str, ...] = ()
 
 
-def _within_narrowed_bounds(
-    declaration: ExperimentDeclaration, architecture: type[Architecture]
-) -> dict[str, Any]:
-    """Return a value for each network hyperparameter the declaration narrows.
+def _point_within(declaration: ExperimentDeclaration) -> dict[str, Any]:
+    """Return one point inside the declaration's narrowed Search Space.
 
-    A default the narrowed bounds leave out is a network the Study never
-    builds, so `check` builds one it does: a Choice's first option, or a
-    FloatRange's low end.
+    Each hyperparameter takes a Choice's first option or a FloatRange's low
+    end, so the network built is one the Study could build.
     """
-    own = architecture.network_defaults()
     return {
         name: bound.options[0] if isinstance(bound, Choice) else bound.low
         for name, bound in declaration.resolved_search_space().items()
-        if name in own and name in declaration.search_space
     }
 
 
-def pass_forward(
-    architecture: type[Architecture],
-    features: torch.Tensor,
-    *,
-    input_shape: tuple[int, ...],
-    num_outputs: int,
-    hyperparameters: Mapping[str, Any] | None = None,
-) -> CheckResult:
-    """Build `architecture` for `input_shape` and pass the batch `features` forward.
+# What building or running the Data Pipeline or the Architecture can raise.
+_FAILURES = (ValueError, TypeError, RuntimeError, OSError)
 
-    The network is built for a Data Pipeline's per-example `input_shape` and
-    `num_outputs`, with its default hyperparameters except those given. The
-    batch must hold examples of `input_shape`, and must come out as
-    (batch, num_outputs). Raise `CheckError`, naming the Architecture and the
-    shapes, if building, the batch or its outputs fail that. `check` uses it
-    on a real batch; tests use it on fixture Items, with no Dataset Variant.
+
+def _built_pipeline(declaration: ExperimentDeclaration) -> BuiltPipeline:
+    try:
+        return declaration.data_pipeline.build().build()
+    except _FAILURES as error:
+        msg = f"Building the Data Pipeline failed: {error}"
+        raise CheckError(msg) from error
+
+
+def _batch(
+    run: Callable[[pathlib.Path], torch.Tensor],
+    items: Sequence[pathlib.Path],
+    variant: str,
+) -> torch.Tensor:
+    try:
+        return torch.stack([run(item) for item in items])
+    except _FAILURES as error:
+        msg = f"The Data Pipeline's {variant} variant failed on {list(items)}: {error}"
+        raise CheckError(msg) from error
+
+
+def smoke_check(
+    declaration: ExperimentDeclaration,
+    items: Sequence[pathlib.Path],
+    *,
+    num_outputs: int,
+) -> CheckResult:
+    """Pass the `items` through the declared Experiment; read no Dataset Variant.
+
+    The Data Pipeline is built and the Items run through its training and
+    evaluation variants. The Architecture is built for the pipeline's output
+    shape and `num_outputs`, at one point inside the declaration's narrowed
+    Search Space, and each batch passes forward. Raise `CheckError`, naming
+    the step and the shapes, for any failure, since each is a defect of the
+    declaration, its Data Pipeline or its Architecture. Return the training
+    batch's shapes.
     """
+    if not items:
+        msg = "smoke_check needs at least one Item"
+        raise CheckError(msg)
+    built = _built_pipeline(declaration)
+    input_shape = built.output_shape.tensor_shape
+    batches = {
+        "training": _batch(built.training, items, "training"),
+        "evaluation": _batch(built.evaluation, items, "evaluation"),
+    }
+    for variant, batch in batches.items():
+        if tuple(batch.shape[1:]) != input_shape:
+            msg = (
+                f"The Data Pipeline's {variant} variant gave {tuple(batch.shape[1:])} "
+                f"per example, not the {input_shape} it declared"
+            )
+            raise CheckError(msg)
+
+    architecture = declaration.architecture_class()
+    point = _point_within(declaration)
     try:
         model = architecture(
-            input_shape=input_shape,
-            num_outputs=num_outputs,
-            **(hyperparameters or {}),
-        )
-    except (ValueError, RuntimeError) as error:
+            input_shape=input_shape, num_outputs=num_outputs, **point
+        ).eval()
+    except _FAILURES as error:
         msg = (
-            f"Building Architecture {architecture.name!r} for the Data Pipeline's "
-            f"output shape {input_shape} with {num_outputs} outputs failed: {error}"
+            f"Building Architecture {architecture.name!r} at {point} for the Data "
+            f"Pipeline's output shape {input_shape} with {num_outputs} outputs "
+            f"failed: {error}"
         )
         raise CheckError(msg) from error
 
-    batch_shape = tuple(features.shape)
-    if batch_shape[1:] != input_shape:
-        msg = (
-            f"A batch came out of the Data Pipeline as {batch_shape[1:]} per "
-            f"example, not the {input_shape} it declared"
-        )
-        raise CheckError(msg)
-
-    model.eval()
-    try:
-        with torch.no_grad():
-            outputs = model(features)
-    except RuntimeError as error:
-        msg = (
-            f"Architecture {architecture.name!r} failed on a batch of shape "
-            f"{batch_shape}: {error}"
-        )
-        raise CheckError(msg) from error
-    output_shape = tuple(outputs.shape)
-    if output_shape != (batch_shape[0], num_outputs):
-        msg = (
-            f"Architecture {architecture.name!r} mapped a batch of {batch_shape} to "
-            f"{output_shape}, not ({batch_shape[0]}, {num_outputs})"
-        )
-        raise CheckError(msg)
+    output_shapes = {}
+    for variant, batch in batches.items():
+        try:
+            with torch.no_grad():
+                outputs = model(batch)
+        except _FAILURES as error:
+            msg = (
+                f"Architecture {architecture.name!r} failed on the {variant} batch "
+                f"of shape {tuple(batch.shape)}: {error}"
+            )
+            raise CheckError(msg) from error
+        output_shapes[variant] = tuple(outputs.shape)
+        if output_shapes[variant] != (len(items), num_outputs):
+            msg = (
+                f"Architecture {architecture.name!r} mapped the {variant} batch of "
+                f"{tuple(batch.shape)} to {output_shapes[variant]}, not "
+                f"({len(items)}, {num_outputs})"
+            )
+            raise CheckError(msg)
     return CheckResult(
-        input_shape=input_shape, batch_shape=batch_shape, output_shape=output_shape
+        input_shape=input_shape,
+        batch_shape=tuple(batches["training"].shape),
+        output_shape=output_shapes["training"],
     )
 
 
@@ -130,18 +162,15 @@ def check(  # noqa: PLR0913 - each argument is a Project's own choice
     num_outputs: int,
     batch_size: int = 2,
 ) -> CheckResult:
-    """Pass one real batch of the declared Experiment forward; train nothing.
+    """Run `smoke_check` on real Items of the declared Dataset Variant; train nothing.
 
     The Dataset Variant `declaration.dataset_run_id` is loaded from `store`
     (raising `VariantStoreError` unless it is a finalized variant there) and
-    checked against the declaration (raising `VariantMismatchError`). The Data
-    Pipeline is built, then the Architecture for the pipeline's output shape
-    and `num_outputs`: with its default hyperparameters, except that each
-    one the declaration narrows takes a value its narrowed bounds allow. One
-    batch of up to `batch_size` Training set Items, read from the Item Store
-    at `item_store_root` and labelled by their index in `classes`, runs
-    through the training variant of the pipeline and the network. Raise
-    `CheckError`, naming the step and the shapes, if any of that fails.
+    checked against the declaration (raising `VariantMismatchError`). Up to
+    `batch_size` Items of its Training set, read from the Item Store at
+    `item_store_root`, then go through `smoke_check`. Their labels must be
+    among `classes`. Raise `CheckError` if the Training set is empty or
+    `smoke_check` fails.
     """
     try:
         variant = load_variant(store, declaration.dataset_run_id)
@@ -150,29 +179,16 @@ def check(  # noqa: PLR0913 - each argument is a Project's own choice
         raise VariantStoreError(msg) from error
     recommendations = tuple(declaration.validate_variant(variant))
 
-    try:
-        built = declaration.data_pipeline.build().build()
-    except ValueError as error:
-        msg = f"Building the Data Pipeline failed: {error}"
-        raise CheckError(msg) from error
-
     dataset = variant.torch_dataset(
         SetName.TRAINING,
         item_store_root=item_store_root,
-        pipeline=built.training,
+        pipeline=_built_pipeline(declaration).training,
         classes=classes,
     )
     if len(dataset) == 0:
         msg = f"The Training set of Dataset Variant {variant.spec.name!r} is empty"
         raise CheckError(msg)
-    features, _labels = next(iter(DataLoader(dataset, batch_size=batch_size)))
-
-    architecture = declaration.architecture_class()
-    result = pass_forward(
-        architecture,
-        features,
-        input_shape=built.output_shape.tensor_shape,
-        num_outputs=num_outputs,
-        hyperparameters=_within_narrowed_bounds(declaration, architecture),
+    result = smoke_check(
+        declaration, dataset.image_paths[:batch_size], num_outputs=num_outputs
     )
     return dataclasses.replace(result, recommendations=recommendations)

@@ -1,9 +1,8 @@
-"""Test helpers: noise-image trees, file snapshots, Item Store damage, Search Spaces.
+"""File helpers: noise-image trees, file snapshots, and Item Store paths and damage.
 
 Noise trees test how a system works without real data; snapshots show what a
 step added, removed or rewrote; `stored_path` and `tamper` find a stored Item
-and damage it the way an accidental edit, truncation or bit rot would;
-`sample_search_space` draws the points a Study's Trials could be given.
+and damage it the way an accidental edit, truncation or bit rot would.
 
 Nothing here knows about any one Project's layout or file names: callers pass
 the relative paths they need (or build them with `paths_per_folder`). Any
@@ -11,15 +10,10 @@ Project-specific naming, such as a Group prefix, is built by the caller.
 """
 
 import pathlib
-import warnings
 from collections.abc import Iterable, Mapping
-from typing import Any
 
 import numpy as np
-import optuna
 from PIL import Image
-
-from ml_framework.architectures import SearchSpace
 
 
 def paths_per_folder(counts: Mapping[str, int]) -> list[str]:
@@ -95,20 +89,3 @@ def quarantined_contents(root: pathlib.Path) -> list[bytes]:
     if not folder.is_dir():
         return []
     return [path.read_bytes() for path in sorted(folder.iterdir()) if path.is_file()]
-
-
-def sample_search_space(
-    search_space: SearchSpace, *, n_points: int, seed: int = 0
-) -> list[dict[str, Any]]:
-    """Draw `n_points` points of `search_space` as a Study's Trials would get them.
-
-    Each point is drawn by an Optuna Trial of a throwaway in-memory Study with
-    a seeded random sampler, through `SearchSpace.suggest`, so bounds Optuna
-    can't sample raise here as they would in a Study. A warning raises too,
-    such as Optuna's about a Choice option that a Study's persistent storage
-    can't keep. The same seed gives the same points.
-    """
-    study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=seed))
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        return [search_space.suggest(study.ask()) for _ in range(n_points)]

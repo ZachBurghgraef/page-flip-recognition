@@ -9,7 +9,7 @@ from ml_framework.experiments.check import (
     CheckError,
     CheckResult,
     check,
-    pass_forward,
+    smoke_check,
 )
 from ml_framework.experiments.declaration import (
     DECLARATION_NAME,
@@ -56,5 +56,5 @@ __all__ = [
     "check",
     "load_declaration",
     "metric_choice",
-    "pass_forward",
+    "smoke_check",
 ]
