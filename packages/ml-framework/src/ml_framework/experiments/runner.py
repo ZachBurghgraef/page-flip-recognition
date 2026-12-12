@@ -14,7 +14,7 @@ Project passes. A Trial also records its point of the Search Space.
 
 When the Study ends, its best Trial is the Candidate. It is scored once on the
 Test set, with a confidence interval that resamples whole Groups, logged as
-an MLflow PyTorch model and registered in the Model Registry. Checkpoints of
+an MLflow ONNX model and registered in the Model Registry. Checkpoints of
 the completed Trials that lost are deleted; pruned Trials' stay while the
 declaration keeps them. Every Trial's run record stays.
 
@@ -34,7 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import lightning as L
-import mlflow.pytorch
+import mlflow.onnx
 import numpy as np
 import optuna
 import torch
@@ -67,10 +67,10 @@ INPUT_CONTEXT = "experiment"
 DECLARATION_ARTIFACT = "declaration.json"
 PIPELINE_ARTIFACT = "data_pipeline.json"
 COMPONENTS_ARTIFACT = "training_components.json"
-# Where the Candidate is logged on its Trial run: as an MLflow PyTorch model,
-# and its best checkpoint beside it, to train further from.
+# Where the Candidate is logged on its Trial run, as an MLflow ONNX model.
 CANDIDATE_MODEL = "candidate"
-CANDIDATE_CHECKPOINT_ARTIFACT = "candidate_checkpoint"
+# The ONNX graph's input and output names, and its one dynamic axis.
+ONNX_INPUT, ONNX_OUTPUT, BATCH_AXIS = "features", "outputs", "batch"
 CANDIDATE_TAG = "candidate"
 BEST_CHECKPOINT = "best"
 LAG_CHECKPOINT = "lag"
@@ -119,8 +119,10 @@ class RunOptions:
 class StudyResult:
     """What a Study produced: its run, and its Candidate scored on the Test set.
 
-    `model_uri` is the registered version, `models:/<Experiment>/<version>`,
-    which `mlflow.pytorch.load_model` and `mlflow.pyfunc.load_model` load.
+    `model_uri` is the registered version, `models:/<Experiment>/<version>`:
+    an ONNX model that `mlflow.pyfunc.load_model` or any ONNX runtime loads.
+    `candidate_checkpoint` is the Candidate's Lightning checkpoint, kept on
+    disk only, to train further from.
     `test_metrics` are the Candidate's, as `test_<metric>`; `test_interval`
     is the declared objective's, with its Group-resampled interval.
     """
@@ -212,6 +214,7 @@ class _Setting:
             "input_shape": json.dumps(list(self.built.output_shape.tensor_shape)),
             "pipeline_hash": self.pipeline.hash,
             "training_components_hash": self.components.hash(),
+            "seed": str(self.options.seed),
         }.items():
             self.client.log_param(run_id, key, value)
 
@@ -347,6 +350,7 @@ def _run_trial(setting: _Setting, study_run_id: str, trial: optuna.Trial) -> flo
             client.set_tag(run_id, "checkpoint_dir", str(folder))
             for key, value in hyperparameters.items():
                 client.log_param(run_id, key, value)
+            client.log_param(run_id, "trial_seed", _trial_seed(setting, trial))
             score = _train(setting, trial, run_id, folder, hyperparameters)
         except optuna.TrialPruned:
             # Lightning marks the run failed; `terminating` marks it finished.
@@ -358,6 +362,11 @@ def _run_trial(setting: _Setting, study_run_id: str, trial: optuna.Trial) -> flo
         client.log_metric(run_id, f"best_{setting.monitor}", score)
         client.set_tag(run_id, "trial_state", TrialState.COMPLETE.name)
     return score
+
+
+def _trial_seed(setting: _Setting, trial: optuna.Trial) -> int:
+    """Return the seed of one Trial's weights: the Project's seed plus its number."""
+    return setting.options.seed + trial.number
 
 
 def _batch_size(setting: _Setting, hyperparameters: Mapping[str, Any]) -> int:
@@ -373,7 +382,7 @@ def _train(
 ) -> float:
     """Fit one Trial's network; return its best Validation set objective value."""
     options = setting.options
-    L.seed_everything(options.seed + trial.number, workers=True, verbose=False)
+    L.seed_everything(_trial_seed(setting, trial), workers=True, verbose=False)
     architecture = setting.declaration.architecture_class()
     model = architecture(
         input_shape=setting.built.output_shape.tensor_shape,
@@ -500,7 +509,6 @@ def _promote(
     client.set_tag(run_id, CANDIDATE_TAG, "true")
     client.set_tag(run_id, "checkpoints", "kept")
 
-    client.log_artifact(run_id, str(checkpoint), CANDIDATE_CHECKPOINT_ARTIFACT)
     version = _register(
         setting,
         run_id,
@@ -531,32 +539,44 @@ def _register(
     checkpoint: pathlib.Path,
     tags: Mapping[str, str],
 ) -> ModelVersion:
-    """Log the Candidate as an MLflow PyTorch model and register it.
+    """Log the Candidate as an MLflow ONNX model and register it.
 
-    The model predicts only: it is the Architecture rebuilt from
-    `checkpoint` without the Training Components, so loading it needs the
-    ML Framework installed. Its signature and input example come from one
-    real Test set example. The registered model is named after the
-    Experiment; each Study adds a version. It is saved and logged through
-    the client, so MLflow's global tracking and registry URIs are untouched.
+    The Architecture is rebuilt from `checkpoint` without the Training
+    Components and exported to ONNX with a dynamic batch axis, so any ONNX
+    runtime loads it for any batch size: no pickle, no ML Framework. Its
+    signature and input example come from one real Test set example. The
+    registered model is named after the Experiment; each Study adds a
+    version. It is saved and logged through the client, so MLflow's global
+    tracking and registry URIs are untouched. The Lightning checkpoint stays
+    on disk only.
     """
     architecture = setting.declaration.architecture_class()
     model = architecture.load_from_checkpoint(checkpoint, map_location="cpu").eval()
     features, _label = setting.datasets[SetName.TEST][0]
-    example = features.unsqueeze(0).numpy()
+    example = features.unsqueeze(0)
     with torch.no_grad():
-        outputs = model(features.unsqueeze(0)).numpy()
+        outputs = model(example).numpy()
+    exported = torch.onnx.export(
+        model,
+        (example,),
+        dynamo=True,
+        input_names=[ONNX_INPUT],
+        output_names=[ONNX_OUTPUT],
+        dynamic_shapes=({0: torch.export.Dim(BATCH_AXIS, min=1)},),
+        verbose=False,
+    )
+    if exported is None:
+        msg = f"Exporting Architecture {architecture.name!r} to ONNX gave no model"
+        raise RuntimeError(msg)
     client = setting.client
     with tempfile.TemporaryDirectory() as folder:
         saved = pathlib.Path(folder) / CANDIDATE_MODEL
-        mlflow.pytorch.save_model(
-            model,
+        mlflow.onnx.save_model(
+            exported.model_proto,
             saved,
-            signature=infer_signature(example, outputs),
-            input_example=example,
-            # The pickled Architecture takes any batch size; a pt2 export
-            # fixes the example's.
-            serialization_format="pickle",
+            signature=infer_signature(example.numpy(), outputs),
+            input_example=example.numpy(),
+            save_as_external_data=False,
         )
         client.log_artifacts(run_id, str(saved), CANDIDATE_MODEL)
     name = setting.declaration.name

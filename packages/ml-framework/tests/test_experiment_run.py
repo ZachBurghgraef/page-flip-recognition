@@ -3,17 +3,18 @@
 import json
 import pathlib
 import subprocess
+import sys
 from fractions import Fraction
 from typing import Any
 
 import mlflow.artifacts
 import mlflow.pyfunc
-import mlflow.pytorch
 import numpy as np
 import optuna
 import pandas as pd
 import pytest
 import torch
+import yaml
 from mlflow import MlflowClient
 from mlflow.entities import Run
 
@@ -266,7 +267,7 @@ def test_the_best_trial_is_registered_as_the_candidate(
     candidate = client.get_run(result.candidate_run_id)
     assert candidate.data.tags["candidate"] == "true"
     assert {a.path for a in client.list_artifacts(result.candidate_run_id)} >= {
-        "candidate_checkpoint"
+        "candidate"
     }
     assert result.model_uri == f"models:/noise-baseline/{result.model_version}"
     interval = result.test_interval
@@ -487,19 +488,69 @@ def test_a_variant_with_an_empty_set_is_refused_before_any_run(
     assert client.get_experiment_by_name("noise-baseline") is None
 
 
-def test_the_registered_candidate_loads_as_an_mlflow_model(
-    study: tuple[Any, StudyResult], monkeypatch: pytest.MonkeyPatch
+def test_the_registered_candidate_is_onnx_with_no_pickle_in_it(
+    study: tuple[Any, StudyResult], tmp_path: pathlib.Path
 ) -> None:
-    """Through mlflow.pytorch and mlflow.pyfunc, it predicts as the Candidate does."""
-    (store, item_store, variant), result = study
-    built = _declare(variant.run_id).data_pipeline.build().build()
+    """An ONNX flavor only: no file that torch.save or pickle wrote."""
+    store = study[0][0]
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+    [version] = client.search_model_versions("name = 'noise-baseline'")
+    folder = pathlib.Path(
+        mlflow.artifacts.download_artifacts(
+            artifact_uri=version.source, dst_path=str(tmp_path)
+        )
+    )
+    files = sorted(p.name for p in folder.rglob("*") if p.is_file())
+
+    assert "model.onnx" in files
+    assert not [f for f in files if f.endswith((".ckpt", ".pt", ".pth", ".pkl"))]
+    mlmodel = yaml.safe_load((folder / "MLmodel").read_text())
+    assert set(mlmodel["flavors"]) == {"onnx", "python_function"}
+    [features] = json.loads(mlmodel["signature"]["inputs"])
+    assert features["tensor-spec"]["shape"] == [-1, 1, 16, 16]  # any batch size
+
+
+def _test_batch(
+    stores: tuple[ProjectStore, pathlib.Path, DatasetVariant], size: int
+) -> torch.Tensor:
+    _store, item_store, variant = stores
+    built = _declare(variant.run_id or "").data_pipeline.build().build()
     test_set = variant.torch_dataset(
         SetName.TEST,
         item_store_root=item_store,
         pipeline=built.evaluation,
         classes=CLASSES,
     )
-    batch = torch.stack([test_set[i][0] for i in range(len(test_set))])
+    return torch.stack([test_set[i % len(test_set)][0] for i in range(size)])
+
+
+# Runs the ONNX model with onnxruntime alone: importing the ML Framework,
+# torch or Lightning fails, and numpy reads and writes with pickling off.
+_ONNXRUNTIME_ONLY = """
+import pathlib, sys
+for blocked in ("ml_framework", "torch", "lightning", "mlflow"):
+    sys.modules[blocked] = None
+import numpy as np
+import onnxruntime
+model, folder = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+session = onnxruntime.InferenceSession(str(model / "model.onnx"))
+batch = np.load(folder / "batch.npy", allow_pickle=False)
+[outputs] = session.run(None, {"features": batch})
+np.save(folder / "outputs.npy", outputs, allow_pickle=False)
+"""
+
+
+@pytest.mark.parametrize("size", [1, 4])
+def test_the_registered_candidate_predicts_as_the_candidate_does(
+    study: tuple[Any, StudyResult],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    size: int,
+) -> None:
+    """Through mlflow.pyfunc, and onnxruntime with no ML Framework, at any size."""
+    stores, result = study
+    store = stores[0]
+    batch = _test_batch(stores, size)
     candidate = BaselineCNN.load_from_checkpoint(
         result.candidate_checkpoint, map_location="cpu"
     ).eval()
@@ -508,15 +559,34 @@ def test_the_registered_candidate_loads_as_an_mlflow_model(
 
     monkeypatch.setenv("MLFLOW_TRACKING_URI", store.tracking_uri)
     monkeypatch.setenv("MLFLOW_REGISTRY_URI", store.tracking_uri)
-    as_pytorch = mlflow.pytorch.load_model(result.model_uri).eval()
-    as_pyfunc = mlflow.pyfunc.load_model(result.model_uri)
-    with torch.no_grad():
-        from_pytorch = as_pytorch(batch).numpy()
-    from_pyfunc = np.asarray(as_pyfunc.predict(batch.numpy()))
+    predicted = mlflow.pyfunc.load_model(result.model_uri).predict(batch.numpy())
+    from_pyfunc = predicted["outputs"]  # by the ONNX graph's output name
+    folder = mlflow.artifacts.download_artifacts(
+        artifact_uri=result.model_uri, dst_path=str(tmp_path)
+    )
+    np.save(tmp_path / "batch.npy", batch.numpy())
+    subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-I", "-c", _ONNXRUNTIME_ONLY, folder, str(tmp_path)],
+        check=True,
+    )
+    from_onnxruntime = np.load(tmp_path / "outputs.npy")
 
-    np.testing.assert_allclose(from_pytorch, expected, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(from_pyfunc, expected, rtol=1e-5, atol=1e-6)
-    assert as_pyfunc.metadata.get_input_schema() is not None
+    assert from_onnxruntime.shape == (size, 1)
+    np.testing.assert_allclose(from_pyfunc, expected, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(from_onnxruntime, expected, rtol=1e-4, atol=1e-5)
+
+
+def test_the_projects_seed_is_logged_on_every_run(tmp_path: pathlib.Path) -> None:
+    """The Study run and each Trial run record it; a Trial also its own seed."""
+    stores = _finalize(tmp_path)
+    _run(stores, _declare(stores[2].run_id or ""), _options(seed=1234))
+
+    runs = _runs(stores[0], "noise-baseline")
+    assert {r.data.params["seed"] for r in runs} == {"1234"}
+    trials = [r for r in runs if r.data.tags["run_type"] == "trial"]
+    assert sorted(
+        (int(r.data.tags["trial_number"]), r.data.params["trial_seed"]) for r in trials
+    ) == [(0, "1234"), (1, "1235")]
 
 
 class _PruneTrialOneAtFirstReport(optuna.pruners.BasePruner):
