@@ -1,0 +1,656 @@
+"""`run()`: an Experiment's Study, its Trials, and the Candidate it produces.
+
+One Project store holds the runs (ADR 0003). The Experiment is an MLflow
+experiment of the same name; its Study is a parent run and each Trial a
+nested child run that `run` creates itself and hands to Lightning's
+`MLFlowLogger`, so each Trial is exactly one run. Optuna keeps the Study in
+the store's `optuna.db`, and prunes Trials through its Lightning callback.
+
+Every Study and Trial run records what produced it: the finalized Dataset
+Variant as a dataset input (its Manifest hash as the digest) and a
+`dataset_run_id` tag, the declaration, the Data Pipeline's description and
+hash, the Training Components, the input shape, and the source version the
+Project passes. A Trial also records its point of the Search Space.
+
+When the Study ends, its best Trial is the Candidate. It is scored once on the
+Test set, with a confidence interval that resamples whole Groups, logged as
+an MLflow ONNX model and registered in the Model Registry. Checkpoints of
+the completed Trials that lost are deleted; pruned Trials' stay while the
+declaration keeps them. Every Trial's run record stays.
+
+How the Study runs (seed, sampler, pruner, bootstrap, source tags,
+accelerator, workers, extra Trainer settings) is the Project's choice,
+passed as `RunOptions`; the Framework sets none of the policy.
+"""
+
+import dataclasses
+import json
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import warnings
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+import lightning as L
+import mlflow.onnx
+import numpy as np
+import optuna
+import torch
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+from lightning.pytorch.loggers import MLFlowLogger
+from mlflow import MlflowClient
+from mlflow.entities.model_registry import ModelVersion
+from mlflow.exceptions import MlflowException
+from mlflow.models import infer_signature
+from mlflow.utils.mlflow_tags import MLFLOW_PARENT_RUN_ID
+from optuna.trial import TrialState
+from optuna_integration import PyTorchLightningPruningCallback
+from torch.utils.data import DataLoader, Dataset
+
+from ml_framework.experiments.bootstrap import ConfidenceInterval, group_bootstrap
+from ml_framework.experiments.check import check
+from ml_framework.experiments.declaration import ExperimentDeclaration
+from ml_framework.manifest import effective_groups
+from ml_framework.pipelines import BuiltPipeline, DataPipeline
+from ml_framework.profile import SetName
+from ml_framework.project_store import ProjectStore
+from ml_framework.tracking import terminating
+from ml_framework.training.components import TrainingComponents
+from ml_framework.variants import DatasetVariant, VariantStoreError, load_variant
+
+STUDY_RUN = "study"
+TRIAL_RUN = "trial"
+# How a Study or Trial run used its Dataset Variant, as the input's context.
+INPUT_CONTEXT = "experiment"
+DECLARATION_ARTIFACT = "declaration.json"
+PIPELINE_ARTIFACT = "data_pipeline.json"
+COMPONENTS_ARTIFACT = "training_components.json"
+# Where the Candidate is logged on its Trial run, as an MLflow ONNX model.
+CANDIDATE_MODEL = "candidate"
+# The ONNX graph's input and output names, and its one dynamic axis.
+ONNX_INPUT, ONNX_OUTPUT, BATCH_AXIS = "features", "outputs", "batch"
+CANDIDATE_TAG = "candidate"
+BEST_CHECKPOINT = "best"
+LAG_CHECKPOINT = "lag"
+GIT_COMMIT_TAG = "mlflow.source.git.commit"
+GIT_DIRTY_TAG = "git_dirty"
+UNKNOWN = "unknown"
+
+
+class NoCandidateError(RuntimeError):
+    """No Trial of the Study completed, so the Experiment has no Candidate."""
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class Bootstrap:
+    """How the Candidate's Test set interval is drawn (`group_bootstrap`)."""
+
+    resamples: int
+    confidence: float
+    seed: int
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class RunOptions:
+    """How a Study runs: every choice that is policy, the Project makes.
+
+    `batch_size` is used when the Search Space doesn't tune it. `seed` seeds
+    each Trial's weights (plus its number). `sampler` and `pruner` are
+    Optuna's: a pruner that never prunes is `optuna.pruners.NopPruner()`.
+    `source_tags` are set on every run to say which code ran, as
+    `source_tags(repo)` gives them. `trainer` holds further Lightning
+    `Trainer` arguments, such as `limit_train_batches`.
+    """
+
+    seed: int
+    batch_size: int
+    sampler: optuna.samplers.BaseSampler
+    pruner: optuna.pruners.BasePruner
+    bootstrap: Bootstrap
+    source_tags: Mapping[str, str]
+    accelerator: str = "auto"
+    num_workers: int = 0
+    trainer: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class StudyResult:
+    """What a Study produced: its run, and its Candidate scored on the Test set.
+
+    `model_uri` is the registered version, `models:/<Experiment>/<version>`:
+    an ONNX model that `mlflow.pyfunc.load_model` or any ONNX runtime loads.
+    `candidate_checkpoint` is the Candidate's Lightning checkpoint, kept on
+    disk only, to train further from.
+    `test_metrics` are the Candidate's, as `test_<metric>`; `test_interval`
+    is the declared objective's, with its Group-resampled interval.
+    """
+
+    study_run_id: str
+    candidate_run_id: str
+    candidate_trial: int
+    candidate_checkpoint: pathlib.Path
+    model_version: str
+    model_uri: str
+    test_metrics: dict[str, float]
+    test_interval: ConfidenceInterval
+
+
+def source_tags(repo: pathlib.Path) -> dict[str, str]:
+    """Return the git commit at `repo`, and whether its tree has changes, as tags.
+
+    If `repo` is not a git checkout or git is missing, warn, and tag both as
+    `unknown`: a run is never left without saying which code ran.
+    """
+    try:
+        commit = _git(repo, "rev-parse", "HEAD")
+        changes = _git(repo, "status", "--porcelain")
+    except (OSError, subprocess.CalledProcessError) as error:
+        warnings.warn(
+            f"No git commit for {repo}; runs are tagged {UNKNOWN!r}: {error}",
+            stacklevel=2,
+        )
+        return {GIT_COMMIT_TAG: UNKNOWN, GIT_DIRTY_TAG: UNKNOWN}
+    return {GIT_COMMIT_TAG: commit, GIT_DIRTY_TAG: str(bool(changes)).lower()}
+
+
+def _git(repo: pathlib.Path, *args: str) -> str:
+    completed = subprocess.run(  # noqa: S603 - fixed git arguments, no shell
+        ["git", *args],  # noqa: S607 - git from PATH, as a person runs it
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+@dataclasses.dataclass(frozen=True)
+class _Setting:
+    """What every Study and Trial run of one Study shares."""
+
+    declaration: ExperimentDeclaration
+    store: ProjectStore
+    client: MlflowClient
+    experiment_id: str
+    variant: DatasetVariant
+    pipeline: DataPipeline
+    built: BuiltPipeline
+    components: TrainingComponents
+    num_outputs: int
+    datasets: Mapping[SetName, Dataset]
+    options: RunOptions
+
+    @property
+    def monitor(self) -> str:
+        """Return the Validation set metric the Study optimizes, as logged."""
+        return f"val_{self.declaration.study.objective}"
+
+    @property
+    def mode(self) -> str:
+        """Return `max` or `min`, as Lightning's callbacks take the direction."""
+        return "max" if self.declaration.study.direction == "maximize" else "min"
+
+    def tag_and_log(self, run_id: str, run_type: str) -> None:
+        """Record on a run what produced it: data, declaration, pipeline, code."""
+        declaration = self.declaration
+        for key, value in {
+            "run_type": run_type,
+            "dataset_run_id": declaration.dataset_run_id,
+            "architecture": str(declaration.architecture),
+            **self.options.source_tags,
+        }.items():
+            self.client.set_tag(run_id, key, value)
+        self.client.log_inputs(
+            run_id, datasets=[self.variant.dataset_input(INPUT_CONTEXT)]
+        )
+        self.client.log_dict(
+            run_id, declaration.model_dump(mode="json"), DECLARATION_ARTIFACT
+        )
+        self.client.log_dict(run_id, self.pipeline.description(), PIPELINE_ARTIFACT)
+        self.client.log_dict(run_id, self.components.description(), COMPONENTS_ARTIFACT)
+        for key, value in {
+            "input_shape": json.dumps(list(self.built.output_shape.tensor_shape)),
+            "pipeline_hash": self.pipeline.hash,
+            "training_components_hash": self.components.hash(),
+            "seed": str(self.options.seed),
+        }.items():
+            self.client.log_param(run_id, key, value)
+
+
+class _TrialLogger(MLFlowLogger):
+    """Lightning's MLflow logger on a Trial run that `run` created and tags itself.
+
+    `run` logs the Trial's hyperparameters as it chose them, so Lightning's
+    copy of them is not logged a second time.
+    """
+
+    def log_hyperparams(self, params: object) -> None:
+        """Log nothing: the Trial run already holds its hyperparameters."""
+
+
+def run(  # noqa: PLR0913 - each argument is a Project's own choice
+    declaration: ExperimentDeclaration,
+    *,
+    store: ProjectStore,
+    item_store_root: pathlib.Path,
+    classes: Sequence[str],
+    num_outputs: int,
+    components: TrainingComponents,
+    options: RunOptions,
+) -> StudyResult:
+    """Run the declared Experiment's Study and return its Candidate.
+
+    Runs `check` first unless `declaration.check` is False, then always
+    checks the declaration against its Dataset Variant. Each Trial trains on
+    the Training set with `components`, scored by the declared objective on
+    the Validation set; `classes` and `num_outputs` are as for `check`.
+    Raise `NoCandidateError` if no Trial completes; the Study run is then
+    marked failed, as it is if a Trial raises.
+    """
+    if declaration.check:
+        check(
+            declaration,
+            store=store,
+            item_store_root=item_store_root,
+            classes=classes,
+            num_outputs=num_outputs,
+        )
+    try:
+        variant = load_variant(store, declaration.dataset_run_id)
+    except MlflowException as error:
+        msg = f"The Project store holds no run {declaration.dataset_run_id}: {error}"
+        raise VariantStoreError(msg) from error
+    declaration.validate_variant(variant)
+    if declaration.cross_validation is not None:
+        msg = "Training each Trial on cross-validation folds (#11)"
+        raise NotImplementedError(msg)
+
+    pipeline = declaration.data_pipeline.build()
+    built = pipeline.build()
+    datasets = {
+        set_name: variant.torch_dataset(
+            set_name,
+            item_store_root=item_store_root,
+            pipeline=built.training
+            if set_name is SetName.TRAINING
+            else built.evaluation,
+            classes=classes,
+        )
+        for set_name in SetName
+    }
+    empty = [str(name) for name, dataset in datasets.items() if len(dataset) == 0]
+    if empty:
+        msg = f"Dataset Variant {variant.spec.name!r} has empty sets: {empty}"
+        raise ValueError(msg)
+
+    store.root.mkdir(parents=True, exist_ok=True)
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+    setting = _Setting(
+        declaration=declaration,
+        store=store,
+        client=client,
+        experiment_id=store.experiment_id(client, declaration.name),
+        variant=variant,
+        pipeline=pipeline,
+        built=built,
+        components=components,
+        num_outputs=num_outputs,
+        datasets=datasets,
+        options=options,
+    )
+    study_run_id = client.create_run(
+        setting.experiment_id, run_name=f"study-{declaration.name}"
+    ).info.run_id
+    with terminating(client, study_run_id):
+        setting.tag_and_log(study_run_id, STUDY_RUN)
+        return _run_study(setting, study_run_id)
+
+
+def _run_study(setting: _Setting, study_run_id: str) -> StudyResult:
+    declaration = setting.declaration
+    options = setting.options
+    study_name = f"{declaration.name}/{study_run_id}"
+    setting.client.set_tag(study_run_id, "optuna_study_name", study_name)
+    study = optuna.create_study(
+        study_name=study_name,
+        storage=setting.store.optuna_storage,
+        direction=declaration.study.direction,
+        sampler=options.sampler,
+        pruner=options.pruner,
+    )
+    study.optimize(
+        lambda trial: _run_trial(setting, study_run_id, trial),
+        n_trials=declaration.study.n_trials,
+    )
+    if not study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)):
+        msg = f"No Trial of Experiment {declaration.name!r} completed"
+        raise NoCandidateError(msg)
+    best = study.best_trial
+    _clean_up_checkpoints(setting, study.trials, best.number)
+    return _promote(setting, study_run_id, best)
+
+
+def _run_trial(setting: _Setting, study_run_id: str, trial: optuna.Trial) -> float:
+    """Train one Trial in its own nested run; return its best objective value."""
+    client = setting.client
+    hyperparameters = setting.declaration.resolved_search_space().suggest(trial)
+    run_id = client.create_run(
+        setting.experiment_id,
+        run_name=f"trial-{trial.number}",
+        tags={MLFLOW_PARENT_RUN_ID: study_run_id, "trial_number": str(trial.number)},
+    ).info.run_id
+    folder = setting.store.checkpoints / study_run_id / f"trial-{trial.number}"
+    trial.set_user_attr("mlflow_run_id", run_id)
+    trial.set_user_attr("checkpoint_dir", str(folder))
+    with terminating(client, run_id, finished_on=(optuna.TrialPruned,)):
+        try:
+            setting.tag_and_log(run_id, TRIAL_RUN)
+            client.set_tag(run_id, "checkpoint_dir", str(folder))
+            for key, value in hyperparameters.items():
+                client.log_param(run_id, key, value)
+            client.log_param(run_id, "trial_seed", _trial_seed(setting, trial))
+            score = _train(setting, trial, run_id, folder, hyperparameters)
+        except optuna.TrialPruned:
+            # Lightning marks the run failed; `terminating` marks it finished.
+            client.set_tag(run_id, "trial_state", TrialState.PRUNED.name)
+            raise
+        except BaseException:
+            client.set_tag(run_id, "trial_state", TrialState.FAIL.name)
+            raise
+        client.log_metric(run_id, f"best_{setting.monitor}", score)
+        client.set_tag(run_id, "trial_state", TrialState.COMPLETE.name)
+    return score
+
+
+def _trial_seed(setting: _Setting, trial: optuna.Trial) -> int:
+    """Return the seed of one Trial's weights: the Project's seed plus its number."""
+    return setting.options.seed + trial.number
+
+
+def _batch_size(setting: _Setting, hyperparameters: Mapping[str, Any]) -> int:
+    return int(hyperparameters.get("batch_size", setting.options.batch_size))
+
+
+def _train(
+    setting: _Setting,
+    trial: optuna.Trial,
+    run_id: str,
+    folder: pathlib.Path,
+    hyperparameters: Mapping[str, Any],
+) -> float:
+    """Fit one Trial's network; return its best Validation set objective value."""
+    options = setting.options
+    L.seed_everything(_trial_seed(setting, trial), workers=True, verbose=False)
+    architecture = setting.declaration.architecture_class()
+    model = architecture(
+        input_shape=setting.built.output_shape.tensor_shape,
+        num_outputs=setting.num_outputs,
+        components=setting.components,
+        **hyperparameters,
+    )
+    best = ModelCheckpoint(
+        dirpath=folder,
+        filename=BEST_CHECKPOINT,
+        monitor=setting.monitor,
+        mode=setting.mode,
+        save_top_k=1,
+        enable_version_counter=False,
+    )
+    lag = ModelCheckpoint(
+        dirpath=folder,
+        filename=LAG_CHECKPOINT,
+        every_n_epochs=setting.declaration.training.lag_every_epochs,
+        save_top_k=1,
+        enable_version_counter=False,
+    )
+    trainer = L.Trainer(
+        **{
+            "max_epochs": setting.declaration.training.max_epochs,
+            "accelerator": options.accelerator,
+            "logger": _TrialLogger(
+                tracking_uri=setting.store.tracking_uri, run_id=run_id
+            ),
+            "callbacks": [
+                best,
+                lag,
+                EarlyStopping(
+                    monitor=setting.monitor,
+                    mode=setting.mode,
+                    patience=setting.declaration.training.early_stopping_patience,
+                ),
+                PyTorchLightningPruningCallback(trial, monitor=setting.monitor),
+            ],
+            "default_root_dir": folder,
+            **options.trainer,
+        }
+    )
+    batch_size = _batch_size(setting, hyperparameters)
+    trainer.fit(
+        model,
+        train_dataloaders=_loader(setting, SetName.TRAINING, batch_size, shuffle=True),
+        val_dataloaders=_loader(setting, SetName.VALIDATION, batch_size),
+    )
+    if best.best_model_score is None:
+        msg = f"Trial {trial.number} finished training without a {setting.monitor}"
+        raise RuntimeError(msg)
+    return float(best.best_model_score)
+
+
+def _loader(
+    setting: _Setting, set_name: SetName, batch_size: int, *, shuffle: bool = False
+) -> DataLoader:
+    return DataLoader(
+        setting.datasets[set_name],
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=setting.options.num_workers,
+    )
+
+
+def _clean_up_checkpoints(
+    setting: _Setting, trials: Sequence[optuna.trial.FrozenTrial], best: int
+) -> None:
+    """Delete the checkpoints of completed Trials that lost.
+
+    Pruned Trials' go too, unless the declaration keeps them. Each Trial run
+    is tagged `checkpoints`: `deleted`, or what is on disk (`_on_disk`).
+    """
+    keep_pruned = setting.declaration.training.keep_pruned_checkpoints
+    for trial in trials:
+        if trial.number == best or "checkpoint_dir" not in trial.user_attrs:
+            continue
+        deleted = trial.state is TrialState.COMPLETE or (
+            trial.state is TrialState.PRUNED and not keep_pruned
+        )
+        folder = pathlib.Path(trial.user_attrs["checkpoint_dir"])
+        if deleted:
+            shutil.rmtree(folder, ignore_errors=True)
+        setting.client.set_tag(
+            trial.user_attrs["mlflow_run_id"],
+            "checkpoints",
+            "deleted" if deleted else _on_disk(folder),
+        )
+
+
+def _on_disk(folder: pathlib.Path) -> str:
+    """Return `kept` if `folder` holds a checkpoint, else `none`.
+
+    A Trial pruned at its first validation is stopped before any is saved.
+    """
+    return "kept" if any(folder.glob("*.ckpt")) else "none"
+
+
+def _promote(
+    setting: _Setting, study_run_id: str, best: optuna.trial.FrozenTrial
+) -> StudyResult:
+    """Score the best Trial on the Test set and register it as the Candidate."""
+    client = setting.client
+    declaration = setting.declaration
+    run_id = best.user_attrs["mlflow_run_id"]
+    checkpoint = (
+        pathlib.Path(best.user_attrs["checkpoint_dir"]) / f"{BEST_CHECKPOINT}.ckpt"
+    )
+    metrics, interval = _score_on_test_set(setting, checkpoint, best.params)
+    objective = f"test_{declaration.study.objective}"
+    scores = {
+        **metrics,
+        f"{objective}_ci_low": interval.low,
+        f"{objective}_ci_high": interval.high,
+    }
+    for target in (run_id, study_run_id):
+        for key, value in scores.items():
+            client.log_metric(target, key, value)
+    for key, value in best.params.items():
+        client.log_param(study_run_id, key, value)
+    client.set_tag(study_run_id, "candidate_run_id", run_id)
+    client.set_tag(study_run_id, "candidate_trial", str(best.number))
+    client.set_tag(run_id, CANDIDATE_TAG, "true")
+    client.set_tag(run_id, "checkpoints", "kept")
+
+    version = _register(
+        setting,
+        run_id,
+        checkpoint,
+        tags={
+            CANDIDATE_TAG: "true",
+            "study_run_id": study_run_id,
+            "dataset_run_id": declaration.dataset_run_id,
+            "architecture": str(declaration.architecture),
+            **{key: str(value) for key, value in scores.items()},
+        },
+    )
+    return StudyResult(
+        study_run_id=study_run_id,
+        candidate_run_id=run_id,
+        candidate_trial=best.number,
+        candidate_checkpoint=checkpoint,
+        model_version=str(version.version),
+        model_uri=f"models:/{declaration.name}/{version.version}",
+        test_metrics=metrics,
+        test_interval=interval,
+    )
+
+
+def _register(
+    setting: _Setting,
+    run_id: str,
+    checkpoint: pathlib.Path,
+    tags: Mapping[str, str],
+) -> ModelVersion:
+    """Log the Candidate as an MLflow ONNX model and register it.
+
+    The Architecture is rebuilt from `checkpoint` without the Training
+    Components and exported to ONNX with a dynamic batch axis, so any ONNX
+    runtime loads it for any batch size: no pickle, no ML Framework. Its
+    signature and input example come from one real Test set example. The
+    registered model is named after the Experiment; each Study adds a
+    version. It is saved and logged through the client, so MLflow's global
+    tracking and registry URIs are untouched. The Lightning checkpoint stays
+    on disk only.
+    """
+    architecture = setting.declaration.architecture_class()
+    model = architecture.load_from_checkpoint(checkpoint, map_location="cpu").eval()
+    features, _label = setting.datasets[SetName.TEST][0]
+    example = features.unsqueeze(0)
+    with torch.no_grad():
+        outputs = model(example).numpy()
+    exported = torch.onnx.export(
+        model,
+        (example,),
+        dynamo=True,
+        input_names=[ONNX_INPUT],
+        output_names=[ONNX_OUTPUT],
+        dynamic_shapes=({0: torch.export.Dim(BATCH_AXIS, min=1)},),
+        verbose=False,
+    )
+    if exported is None:
+        msg = f"Exporting Architecture {architecture.name!r} to ONNX gave no model"
+        raise RuntimeError(msg)
+    client = setting.client
+    with tempfile.TemporaryDirectory() as folder:
+        saved = pathlib.Path(folder) / CANDIDATE_MODEL
+        mlflow.onnx.save_model(
+            exported.model_proto,
+            saved,
+            signature=infer_signature(example.numpy(), outputs),
+            input_example=example.numpy(),
+            save_as_external_data=False,
+        )
+        client.log_artifacts(run_id, str(saved), CANDIDATE_MODEL)
+    name = setting.declaration.name
+    try:
+        client.create_registered_model(name)
+    except MlflowException as error:
+        if error.error_code != "RESOURCE_ALREADY_EXISTS":
+            raise
+    artifact_uri = client.get_run(run_id).info.artifact_uri
+    return client.create_model_version(
+        name, source=f"{artifact_uri}/{CANDIDATE_MODEL}", run_id=run_id, tags=tags
+    )
+
+
+def _device(accelerator: str) -> torch.device:
+    use_gpu = accelerator != "cpu" and torch.cuda.is_available()
+    return torch.device("cuda" if use_gpu else "cpu")
+
+
+def _score_on_test_set(
+    setting: _Setting, checkpoint: pathlib.Path, hyperparameters: Mapping[str, Any]
+) -> tuple[dict[str, float], ConfidenceInterval]:
+    """Return the Candidate's Test set metrics, and the objective's interval.
+
+    The interval resamples whole Groups of the Test set (`group_bootstrap`).
+    """
+    architecture = setting.declaration.architecture_class()
+    device = _device(setting.options.accelerator)
+    model = architecture.load_from_checkpoint(
+        checkpoint, map_location=device, components=setting.components
+    ).eval()
+    loader = _loader(setting, SetName.TEST, _batch_size(setting, hyperparameters))
+    outputs, targets = [], []
+    with torch.no_grad():
+        for features, labels in loader:
+            outputs.append(model(features.to(device)).cpu())
+            targets.append(labels)
+    output, target = torch.cat(outputs), torch.cat(targets)
+
+    components = setting.components
+    collection = components.metrics.collection("test")
+    collection.update(*components.metrics.prepare(output, target))
+    metrics = {key: float(value) for key, value in collection.compute().items()}
+    metrics["test_loss"] = float(components.loss.compute(output, target))
+
+    manifest = setting.variant.manifest
+    groups = effective_groups(manifest)[manifest["set"] == SetName.TEST.value]
+    bootstrap = setting.options.bootstrap
+    interval = group_bootstrap(
+        _statistic(components, setting.declaration.study.objective, output, target),
+        groups.tolist(),
+        resamples=bootstrap.resamples,
+        confidence=bootstrap.confidence,
+        seed=bootstrap.seed,
+    )
+    return metrics, interval
+
+
+def _statistic(
+    components: TrainingComponents,
+    objective: str,
+    output: torch.Tensor,
+    target: torch.Tensor,
+) -> Callable[[np.ndarray], float]:
+    """Return the objective, as a function of which Test set examples to score."""
+    if objective == "loss":
+        return lambda indices: float(
+            components.loss.compute(output[indices], target[indices])
+        )
+    metric = components.metrics.make()[objective]
+
+    def score(indices: np.ndarray) -> float:
+        metric.reset()
+        metric.update(*components.metrics.prepare(output[indices], target[indices]))
+        return float(metric.compute())
+
+    return score

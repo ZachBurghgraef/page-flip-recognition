@@ -1,0 +1,657 @@
+"""`run()`: a Study of Trials on a fixture variant, in a temporary Project store."""
+
+import json
+import pathlib
+import subprocess
+import sys
+from fractions import Fraction
+from typing import Any
+
+import mlflow.artifacts
+import mlflow.pyfunc
+import numpy as np
+import optuna
+import pandas as pd
+import pytest
+import torch
+import yaml
+from mlflow import MlflowClient
+from mlflow.entities import Run
+
+from ml_framework.architectures import load_architectures
+from ml_framework.architectures.baseline_cnn import BaselineCNN
+from ml_framework.experiments import (
+    Bootstrap,
+    ChoiceBounds,
+    CrossValidation,
+    DataPipelineDeclaration,
+    ExperimentDeclaration,
+    GrayscaleStage,
+    ImageSourceStage,
+    NoCandidateError,
+    NormalizeStage,
+    ResizeStage,
+    RunOptions,
+    StudyResult,
+    StudySettings,
+    TrainingSettings,
+    run,
+    source_tags,
+)
+from ml_framework.experiments import runner as run_module
+from ml_framework.item_store import store_item
+from ml_framework.profile import SetName, SplitStrategy, Unit
+from ml_framework.project_store import ProjectStore
+from ml_framework.testing import write_noise_images
+from ml_framework.training.components import (
+    TrainingComponents,
+    adamw,
+    bce_with_logits,
+    binary_classification_metrics,
+)
+from ml_framework.variants import DatasetVariant, FinalizedVariantError, VariantSpec
+
+load_architectures()  # registers baseline_cnn
+CLASSES = ("a", "b")
+COMPONENTS = TrainingComponents(
+    loss=bce_with_logits(), optimizer=adamw(), metrics=binary_classification_metrics()
+)
+SEVENTY_TEN_TWENTY = SplitStrategy(
+    name="70/10/20",
+    shares={
+        SetName.TRAINING: Fraction(7, 10),
+        SetName.VALIDATION: Fraction(1, 10),
+        SetName.TEST: Fraction(2, 10),
+    },
+)
+SOURCE_TAGS = {"mlflow.source.git.commit": "f" * 40, "git_dirty": "false"}
+
+
+def _options(**changes: Any) -> RunOptions:  # noqa: ANN401
+    return RunOptions(
+        **{
+            "seed": 0,
+            "batch_size": 16,
+            "sampler": optuna.samplers.TPESampler(seed=0),
+            "pruner": optuna.pruners.NopPruner(),
+            "bootstrap": Bootstrap(resamples=20, confidence=0.95, seed=0),
+            "source_tags": SOURCE_TAGS,
+            "accelerator": "cpu",
+            "trainer": {
+                "enable_progress_bar": False,
+                "enable_model_summary": False,
+                "log_every_n_steps": 1,
+            },
+            **changes,
+        }
+    )
+
+
+def _finalize(root: pathlib.Path) -> tuple[ProjectStore, pathlib.Path, DatasetVariant]:
+    """Finalize a 70/10/20 variant: twenty Groups of three noise images."""
+    item_store = root / "item-store"
+    paths = write_noise_images(
+        root / "received",
+        [f"g{g:02d}/{i}.jpg" for g in range(20) for i in range(3)],
+        size=(40, 30),
+    )
+    manifest = pd.DataFrame(
+        [
+            {
+                "file_hash": store_item(path, item_store),
+                "label": CLASSES[int(path.parent.name[1:]) % 2],
+                "group": path.parent.name,
+                "wave": "early",
+            }
+            for path in paths
+        ]
+    )
+    store = ProjectStore(root / "project")
+    variant = DatasetVariant(
+        manifest,
+        VariantSpec(name="noise", unit=Unit.ITEM, strategy=SEVENTY_TEN_TWENTY, seed=0),
+    )
+    variant.finalize(store, item_store)
+    return store, item_store, variant
+
+
+def _declare(run_id: str, **changes: Any) -> ExperimentDeclaration:  # noqa: ANN401
+    fields: dict[str, Any] = {
+        "project": "demo",
+        "name": "noise-baseline",
+        "dataset_run_id": run_id,
+        "data_pipeline": DataPipelineDeclaration(
+            stages=(
+                ImageSourceStage(),
+                GrayscaleStage(),
+                ResizeStage(height=16, width=16),
+                NormalizeStage(mean=0.5, std=0.5),
+            )
+        ),
+        "architecture": "baseline_cnn",
+        "search_space": {"batch_size": ChoiceBounds(options=(16,))},
+        "study": StudySettings(n_trials=2, objective="f1", direction="maximize"),
+        "cross_validation": None,
+        "training": TrainingSettings(max_epochs=1, early_stopping_patience=1),
+    }
+    return ExperimentDeclaration(**{**fields, **changes})
+
+
+def _run(
+    stores: tuple[ProjectStore, pathlib.Path, DatasetVariant],
+    declaration: ExperimentDeclaration,
+    options: RunOptions | None = None,
+) -> StudyResult:
+    store, item_store, _variant = stores
+    return run(
+        declaration,
+        store=store,
+        item_store_root=item_store,
+        classes=CLASSES,
+        num_outputs=1,
+        components=COMPONENTS,
+        options=options or _options(),
+    )
+
+
+def _runs(store: ProjectStore, experiment: str) -> list[Run]:
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+    found = client.get_experiment_by_name(experiment)
+    assert found is not None
+    return client.search_runs([found.experiment_id])
+
+
+@pytest.fixture(scope="module")
+def study(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[tuple[ProjectStore, pathlib.Path, DatasetVariant], StudyResult]:
+    """Two Trials of one epoch on CPU."""
+    stores = _finalize(tmp_path_factory.mktemp("run"))
+    return stores, _run(stores, _declare(stores[2].run_id or ""))
+
+
+def test_a_study_is_one_parent_run_with_one_nested_run_per_trial(
+    study: tuple[Any, StudyResult],
+) -> None:
+    """No extra runs: Lightning logs into the Trial runs `run` creates."""
+    (store, _, _), result = study
+    runs = _runs(store, "noise-baseline")
+    by_type: dict[str, list[Run]] = {}
+    for found in runs:
+        by_type.setdefault(found.data.tags["run_type"], []).append(found)
+
+    assert sorted(by_type) == ["study", "trial"]
+    [study_run] = by_type["study"]
+    trials = by_type["trial"]
+    assert study_run.info.run_id == result.study_run_id
+    assert len(trials) == 2  # noqa: PLR2004
+    assert {t.data.tags["mlflow.parentRunId"] for t in trials} == {result.study_run_id}
+    assert {found.info.status for found in runs} == {"FINISHED"}
+    # Each Trial run holds Lightning's training curves.
+    assert all("val_f1" in t.data.metrics for t in trials)
+    assert all("train_loss" in t.data.metrics for t in trials)
+
+
+def test_every_run_records_what_produced_it(
+    study: tuple[Any, StudyResult],
+) -> None:
+    """Dataset input, dataset_run_id, declaration, pipeline, shape, git commit."""
+    (store, _, variant), result = study
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+    declaration = _declare(variant.run_id)
+    pipeline = declaration.data_pipeline.build()
+
+    for found in _runs(store, "noise-baseline"):
+        run_id = found.info.run_id
+        [dataset_input] = found.inputs.dataset_inputs
+        assert dataset_input.dataset.digest == variant.digest
+        assert found.data.tags["dataset_run_id"] == variant.run_id
+        assert found.data.tags["mlflow.source.git.commit"] == "f" * 40
+        assert found.data.params["input_shape"] == "[1, 16, 16]"
+        assert found.data.params["pipeline_hash"] == pipeline.hash
+        artifacts = {a.path for a in client.list_artifacts(run_id)}
+        assert {
+            "declaration.json",
+            "data_pipeline.json",
+            "training_components.json",
+        } <= artifacts
+        stored = ExperimentDeclaration.model_validate(
+            _artifact_json(store, run_id, "declaration.json")
+        )
+        assert stored == declaration
+        assert _artifact_json(store, run_id, "data_pipeline.json") == (
+            pipeline.description()
+        )
+        if found.data.tags["run_type"] == "trial":
+            assert found.data.params["batch_size"] == "16"
+            assert "learning_rate" in found.data.params
+    assert result.study_run_id
+
+
+def _artifact_json(store: ProjectStore, run_id: str, path: str) -> Any:  # noqa: ANN401
+    local = mlflow.artifacts.download_artifacts(
+        run_id=run_id, artifact_path=path, tracking_uri=store.tracking_uri
+    )
+    return json.loads(pathlib.Path(local).read_text())
+
+
+def test_each_trial_run_is_found_by_the_variants_digest(
+    study: tuple[Any, StudyResult],
+) -> None:
+    """`datasets.digest` finds the Study and both Trials, and nothing else."""
+    (store, _, variant), result = study
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+    experiment = client.get_experiment_by_name("noise-baseline")
+    assert experiment is not None
+
+    found = client.search_runs(
+        [experiment.experiment_id],
+        filter_string=f"datasets.digest = '{variant.digest}'",
+    )
+
+    assert len(found) == 3  # noqa: PLR2004
+    assert result.study_run_id in {f.info.run_id for f in found}
+
+
+def test_the_best_trial_is_registered_as_the_candidate(
+    study: tuple[Any, StudyResult],
+) -> None:
+    """One model version, tagged candidate, scored on the Test set with an interval."""
+    (store, _, _), result = study
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+
+    [version] = client.search_model_versions("name = 'noise-baseline'")
+    assert version.tags["candidate"] == "true"
+    assert version.run_id == result.candidate_run_id
+    assert str(version.version) == result.model_version
+    candidate = client.get_run(result.candidate_run_id)
+    assert candidate.data.tags["candidate"] == "true"
+    assert {a.path for a in client.list_artifacts(result.candidate_run_id)} >= {
+        "candidate"
+    }
+    assert result.model_uri == f"models:/noise-baseline/{result.model_version}"
+    interval = result.test_interval
+    assert interval.low <= interval.estimate <= interval.high
+    assert interval.estimate == pytest.approx(result.test_metrics["test_f1"])
+    study_run = client.get_run(result.study_run_id)
+    assert study_run.data.tags["candidate_run_id"] == result.candidate_run_id
+    assert study_run.data.metrics["test_f1"] == pytest.approx(interval.estimate)
+    assert study_run.data.metrics["test_f1_ci_low"] == pytest.approx(interval.low)
+    assert candidate.data.metrics["test_f1_ci_high"] == pytest.approx(interval.high)
+
+
+def test_only_the_candidates_checkpoints_are_kept_from_completed_trials(
+    study: tuple[Any, StudyResult],
+) -> None:
+    """The losing Trial's checkpoints are deleted; its run record stays."""
+    (store, _, _), result = study
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+    trials = [
+        r for r in _runs(store, "noise-baseline") if r.data.tags["run_type"] == "trial"
+    ]
+    [loser] = [t for t in trials if t.info.run_id != result.candidate_run_id]
+
+    assert result.candidate_checkpoint.is_file()
+    assert result.candidate_checkpoint.name == "best.ckpt"
+    assert not pathlib.Path(loser.data.tags["checkpoint_dir"]).exists()
+    assert client.get_run(loser.info.run_id).data.tags["checkpoints"] == "deleted"
+    assert "val_f1" in loser.data.metrics
+    assert "learning_rate" in loser.data.params
+
+
+class _PruneTrialOneAtEpochOne(optuna.pruners.BasePruner):
+    """Prune Trial 1 once it reports its second epoch, after a `best` checkpoint."""
+
+    def prune(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> bool:
+        """Prune Trial 1 from epoch 1."""
+        del study
+        return trial.number == 1 and (trial.last_step or 0) >= 1
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_a_pruned_trial_keeps_its_checkpoints_only_while_declared(
+    tmp_path: pathlib.Path, *, keep: bool
+) -> None:
+    """Pruned through Optuna's Lightning callback; `lag` is written each epoch."""
+    stores = _finalize(tmp_path)
+    declaration = _declare(
+        stores[2].run_id or "",
+        training=TrainingSettings(
+            max_epochs=2,
+            early_stopping_patience=5,
+            lag_every_epochs=1,
+            keep_pruned_checkpoints=keep,
+        ),
+    )
+
+    result = _run(stores, declaration, _options(pruner=_PruneTrialOneAtEpochOne()))
+
+    runs = _runs(stores[0], "noise-baseline")
+    [pruned] = [r for r in runs if r.data.tags.get("trial_state") == "PRUNED"]
+    assert pruned.info.status == "FINISHED"
+    folder = pathlib.Path(pruned.data.tags["checkpoint_dir"])
+    assert (folder / "best.ckpt").is_file() is keep
+    assert pruned.data.tags["checkpoints"] == ("kept" if keep else "deleted")
+    assert result.candidate_trial == 0
+    assert (result.candidate_checkpoint.parent / "lag.ckpt").is_file()
+
+
+class _PruneAll(optuna.pruners.BasePruner):
+    def prune(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> bool:
+        """Prune every Trial at its first report."""
+        del study, trial
+        return True
+
+
+def test_a_study_with_no_completed_trial_has_no_candidate(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The Study run is marked failed, and nothing is registered."""
+    stores = _finalize(tmp_path)
+
+    with pytest.raises(NoCandidateError, match="No Trial"):
+        _run(stores, _declare(stores[2].run_id or ""), _options(pruner=_PruneAll()))
+
+    [study_run] = [
+        r
+        for r in _runs(stores[0], "noise-baseline")
+        if r.data.tags["run_type"] == "study"
+    ]
+    assert study_run.info.status == "FAILED"
+    client = MlflowClient(tracking_uri=stores[0].tracking_uri)
+    assert client.search_model_versions("name = 'noise-baseline'") == []
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_check_runs_first_unless_the_declaration_turns_it_off(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, *, enabled: bool
+) -> None:
+    """A failing check stops the Study before any run is made."""
+    stores = _finalize(tmp_path)
+
+    def failing_check(*_: object, **__: object) -> None:
+        msg = "check ran"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(run_module, "check", failing_check)
+    monkeypatch.setattr(run_module, "_run_study", lambda *_: "studied")
+    declaration = _declare(stores[2].run_id or "", check=enabled)
+
+    if enabled:
+        with pytest.raises(RuntimeError, match="check ran"):
+            _run(stores, declaration)
+    else:
+        assert _run(stores, declaration) == "studied"
+
+
+def test_cross_validation_is_not_run_yet(tmp_path: pathlib.Path) -> None:
+    """Trials on k folds come with #11; nothing is logged before refusing."""
+    stores = _finalize(tmp_path)
+    declaration = _declare(
+        stores[2].run_id or "", cross_validation=CrossValidation(k=2), check=False
+    )
+
+    with pytest.raises(NotImplementedError, match="#11"):
+        _run(stores, declaration)
+
+
+def test_a_draft_variant_is_not_logged_as_an_input() -> None:
+    """Only a finalized variant has a stored Manifest to point at."""
+    draft = DatasetVariant(
+        pd.DataFrame(
+            {
+                "file_hash": [f"{i:064x}" for i in range(20)],
+                "label": ["a", "b"] * 10,
+                "group": [f"g{i}" for i in range(20)],
+                "wave": ["early"] * 20,
+            }
+        ),
+        VariantSpec(name="draft", unit=Unit.ITEM, strategy=SEVENTY_TEN_TWENTY, seed=0),
+    )
+
+    with pytest.raises(FinalizedVariantError, match="finalized"):
+        draft.dataset_input("experiment")
+
+
+def test_source_tags_name_the_commit_and_whether_the_tree_changed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A git checkout gives its HEAD; any other folder warns and says unknown."""
+    with pytest.warns(UserWarning, match="No git commit"):
+        assert source_tags(tmp_path) == {
+            "mlflow.source.git.commit": "unknown",
+            "git_dirty": "unknown",
+        }
+
+    def git(*args: str) -> str:
+        return subprocess.run(  # noqa: S603
+            ["git", *args],  # noqa: S607
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    (tmp_path / "file").write_text("one")
+    git("add", "file")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one")
+
+    assert source_tags(tmp_path) == {
+        "mlflow.source.git.commit": git("rev-parse", "HEAD"),
+        "git_dirty": "false",
+    }
+    (tmp_path / "file").write_text("two")
+    assert source_tags(tmp_path)["git_dirty"] == "true"
+
+
+def test_a_second_study_of_the_experiment_adds_a_candidate_version(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The registered model is the Experiment's; each Study adds one version."""
+    stores = _finalize(tmp_path)
+    declaration = _declare(
+        stores[2].run_id or "",
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
+    )
+
+    first = _run(stores, declaration)
+    second = _run(stores, declaration)
+
+    assert (first.model_version, second.model_version) == ("1", "2")
+    assert first.study_run_id != second.study_run_id
+
+
+def test_a_variant_with_an_empty_set_is_refused_before_any_run(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty Validation set could score no Trial; nothing is logged."""
+    stores = _finalize(tmp_path)
+    serve = DatasetVariant.torch_dataset
+
+    def no_validation_set(
+        variant: DatasetVariant,
+        set_name: SetName,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> object:
+        dataset = serve(variant, set_name, **kwargs)
+        if set_name is SetName.VALIDATION:
+            dataset.image_paths, dataset.labels = [], []
+        return dataset
+
+    monkeypatch.setattr(DatasetVariant, "torch_dataset", no_validation_set)
+
+    with pytest.raises(ValueError, match=r"empty sets: \['validation'\]"):
+        _run(stores, _declare(stores[2].run_id or "", check=False))
+
+    client = MlflowClient(tracking_uri=stores[0].tracking_uri)
+    assert client.get_experiment_by_name("noise-baseline") is None
+
+
+def test_the_registered_candidate_is_onnx_with_no_pickle_in_it(
+    study: tuple[Any, StudyResult], tmp_path: pathlib.Path
+) -> None:
+    """An ONNX flavor only: no file that torch.save or pickle wrote."""
+    store = study[0][0]
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+    [version] = client.search_model_versions("name = 'noise-baseline'")
+    folder = pathlib.Path(
+        mlflow.artifacts.download_artifacts(
+            artifact_uri=version.source, dst_path=str(tmp_path)
+        )
+    )
+    files = sorted(p.name for p in folder.rglob("*") if p.is_file())
+
+    assert "model.onnx" in files
+    assert not [f for f in files if f.endswith((".ckpt", ".pt", ".pth", ".pkl"))]
+    mlmodel = yaml.safe_load((folder / "MLmodel").read_text())
+    assert set(mlmodel["flavors"]) == {"onnx", "python_function"}
+    [features] = json.loads(mlmodel["signature"]["inputs"])
+    assert features["tensor-spec"]["shape"] == [-1, 1, 16, 16]  # any batch size
+
+
+def _test_batch(
+    stores: tuple[ProjectStore, pathlib.Path, DatasetVariant], size: int
+) -> torch.Tensor:
+    _store, item_store, variant = stores
+    built = _declare(variant.run_id or "").data_pipeline.build().build()
+    test_set = variant.torch_dataset(
+        SetName.TEST,
+        item_store_root=item_store,
+        pipeline=built.evaluation,
+        classes=CLASSES,
+    )
+    return torch.stack([test_set[i % len(test_set)][0] for i in range(size)])
+
+
+# Runs the ONNX model with onnxruntime alone: importing the ML Framework,
+# torch or Lightning fails, and numpy reads and writes with pickling off.
+_ONNXRUNTIME_ONLY = """
+import pathlib, sys
+for blocked in ("ml_framework", "torch", "lightning", "mlflow"):
+    sys.modules[blocked] = None
+import numpy as np
+import onnxruntime
+model, folder = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+session = onnxruntime.InferenceSession(str(model / "model.onnx"))
+batch = np.load(folder / "batch.npy", allow_pickle=False)
+[outputs] = session.run(None, {"features": batch})
+np.save(folder / "outputs.npy", outputs, allow_pickle=False)
+"""
+
+
+@pytest.mark.parametrize("size", [1, 4])
+def test_the_registered_candidate_predicts_as_the_candidate_does(
+    study: tuple[Any, StudyResult],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    size: int,
+) -> None:
+    """Through mlflow.pyfunc, and onnxruntime with no ML Framework, at any size."""
+    stores, result = study
+    store = stores[0]
+    batch = _test_batch(stores, size)
+    candidate = BaselineCNN.load_from_checkpoint(
+        result.candidate_checkpoint, map_location="cpu"
+    ).eval()
+    with torch.no_grad():
+        expected = candidate(batch).numpy()
+
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", store.tracking_uri)
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", store.tracking_uri)
+    predicted = mlflow.pyfunc.load_model(result.model_uri).predict(batch.numpy())
+    from_pyfunc = predicted["outputs"]  # by the ONNX graph's output name
+    folder = mlflow.artifacts.download_artifacts(
+        artifact_uri=result.model_uri, dst_path=str(tmp_path)
+    )
+    np.save(tmp_path / "batch.npy", batch.numpy())
+    subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-I", "-c", _ONNXRUNTIME_ONLY, folder, str(tmp_path)],
+        check=True,
+    )
+    from_onnxruntime = np.load(tmp_path / "outputs.npy")
+
+    assert from_onnxruntime.shape == (size, 1)
+    np.testing.assert_allclose(from_pyfunc, expected, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(from_onnxruntime, expected, rtol=1e-4, atol=1e-5)
+
+
+def test_the_projects_seed_is_logged_on_every_run(tmp_path: pathlib.Path) -> None:
+    """The Study run and each Trial run record it; a Trial also its own seed."""
+    stores = _finalize(tmp_path)
+    _run(stores, _declare(stores[2].run_id or ""), _options(seed=1234))
+
+    runs = _runs(stores[0], "noise-baseline")
+    assert {r.data.params["seed"] for r in runs} == {"1234"}
+    trials = [r for r in runs if r.data.tags["run_type"] == "trial"]
+    assert sorted(
+        (int(r.data.tags["trial_number"]), r.data.params["trial_seed"]) for r in trials
+    ) == [(0, "1234"), (1, "1235")]
+
+
+class _PruneTrialOneAtFirstReport(optuna.pruners.BasePruner):
+    def prune(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> bool:
+        """Prune Trial 1 at its first validation, before any checkpoint."""
+        del study
+        return trial.number == 1
+
+
+def test_a_trial_pruned_before_any_checkpoint_is_tagged_as_having_none(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Kept, but nothing was saved: the tag says what is on disk."""
+    stores = _finalize(tmp_path)
+    _run(
+        stores,
+        _declare(stores[2].run_id or ""),
+        _options(pruner=_PruneTrialOneAtFirstReport()),
+    )
+
+    [pruned] = [
+        r
+        for r in _runs(stores[0], "noise-baseline")
+        if r.data.tags.get("trial_state") == "PRUNED"
+    ]
+    folder = pathlib.Path(pruned.data.tags["checkpoint_dir"])
+    assert pruned.data.tags["checkpoints"] == "none"
+    assert not list(folder.glob("*.ckpt"))
+
+
+def test_lag_is_written_every_lag_every_epochs_epochs(tmp_path: pathlib.Path) -> None:
+    """Every second epoch of three: written after epoch 1, not again after 2."""
+    stores = _finalize(tmp_path)
+    declaration = _declare(
+        stores[2].run_id or "",
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
+        training=TrainingSettings(
+            max_epochs=3, early_stopping_patience=5, lag_every_epochs=2
+        ),
+    )
+
+    result = _run(stores, declaration)
+
+    lag = torch.load(
+        result.candidate_checkpoint.parent / "lag.ckpt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert lag["epoch"] == 1
+
+
+@pytest.mark.parametrize(
+    "choice", ["seed", "batch_size", "sampler", "pruner", "bootstrap", "source_tags"]
+)
+def test_every_policy_choice_is_the_projects_to_make(choice: str) -> None:
+    """RunOptions has no default for any of them (ADR 0005)."""
+    fields = {
+        "seed": 0,
+        "batch_size": 16,
+        "sampler": optuna.samplers.RandomSampler(),
+        "pruner": optuna.pruners.NopPruner(),
+        "bootstrap": Bootstrap(resamples=10, confidence=0.9, seed=0),
+        "source_tags": {},
+    }
+    del fields[choice]
+
+    with pytest.raises(TypeError, match=choice):
+        RunOptions(**fields)
