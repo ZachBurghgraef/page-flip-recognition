@@ -23,7 +23,6 @@ import shutil
 import mlflow
 import numpy as np
 import pytest
-from conftest import EXPERIMENTS, FIXTURE
 from ml_framework.experiments import ExperimentDeclaration, StudyResult
 from ml_framework.profile import SetName
 from ml_framework.project_store import ProjectStore
@@ -36,6 +35,7 @@ from page_flip_recognition.dataset_variants import SEED, build_variants
 from page_flip_recognition.experiment import load, run, run_options
 from page_flip_recognition.training_components import NUM_OUTPUTS
 
+FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "source_dataset"
 # Each committed fixture Frame is stored as this many Duplicates, each in a
 # Recording of its own, so a grouped 70/10/20 Split has Recordings for every
 # set: 3 Recordings become 30.
@@ -115,9 +115,9 @@ class FixtureStudy:
         return self.client.search_runs([found.experiment_id for found in experiments])
 
 
-@pytest.fixture(scope="module", params=EXPERIMENTS, ids=lambda path: path.stem)
+@pytest.fixture(scope="module")
 def fixture_study(
-    request: pytest.FixtureRequest,
+    declaration_path: pathlib.Path,
     source_root: pathlib.Path,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> FixtureStudy:
@@ -128,10 +128,10 @@ def fixture_study(
     (too few Frames for page-flip's policy), so the test opts in to that.
     Every run option is page-flip's except the accelerator.
     """
-    root = tmp_path_factory.mktemp(request.param.stem)
+    root = tmp_path_factory.mktemp(declaration_path.stem)
     store = ProjectStore(root / "store")
     item_store = root / "item-store"
-    declared = load(request.param)
+    declared = load(declaration_path)
     spec = VariantSpec(
         name="fixture-frames",
         unit=declared.architecture_class().unit,

@@ -13,7 +13,6 @@ import shutil
 
 import optuna
 import pytest
-from conftest import EXPERIMENTS
 from ml_framework.architectures import ARCHITECTURES
 from ml_framework.experiments import CheckResult, ExperimentDeclaration
 from ml_framework.profile import Unit
@@ -40,10 +39,9 @@ EXAMPLE = paths.REPO_ROOT / "experiments" / "frame_grouped_baseline_cnn.py"
 FRAME_GROUPED = next(spec for spec in VARIANTS if spec.name == "frame-grouped")
 
 
-@pytest.mark.parametrize("path", EXPERIMENTS, ids=lambda path: path.name)
-def test_every_declaration_parses_with_no_data(path: pathlib.Path) -> None:
+def test_every_declaration_parses_with_no_data(declaration_path: pathlib.Path) -> None:
     """Loading only runs Pydantic: no store or Item is read."""
-    declaration = load(path)
+    declaration = load(declaration_path)
 
     assert declaration.project == "page-flip"
     assert type(declaration).model_validate_json(declaration.model_dump_json()) == (
