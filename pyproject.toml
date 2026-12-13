@@ -60,6 +60,10 @@ environments = ["sys_platform == 'linux'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# importlib: test folders are not packages, and the Project's and the ML
+# Framework's suites share module names (test_imports.py, ...). The default
+# `prepend` mode would refuse the second one in `pytest packages/ml-framework/tests tests`.
+addopts = ["--import-mode=importlib"]
 markers = [
     "gpu: needs a CUDA device, and skips without one; `pytest -m gpu` runs only these",
     "integration: needs real data or a finalized Dataset Variant; CI deselects it",

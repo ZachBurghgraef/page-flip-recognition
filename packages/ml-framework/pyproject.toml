@@ -39,6 +39,9 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# importlib: tests/ is not a package, so module names may repeat those of a
+# Project's suite that is collected in the same run.
+addopts = ["--import-mode=importlib"]
 markers = [
     "gpu: needs a CUDA device, and skips without one; `pytest -m gpu` runs only these",
     "integration: needs real data or a finalized Dataset Variant; CI deselects it",

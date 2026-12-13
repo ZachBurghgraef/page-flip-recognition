@@ -86,3 +86,11 @@ jobs:
       # Variant; check() covers those when an Experiment is submitted.
       - name: Run pytest
         run: uv run --no-sync pytest -m "not integration" ${{ matrix.tests }}
+
+      # Both suites must also collect in one run (`pytest packages/ml-framework/tests
+      # tests`), which a test module name repeated across the two folders breaks
+      # unless pytest's importlib mode is on. Collecting is enough to catch that,
+      # and one leg is enough to run it.
+      - name: Check both suites collect in one run
+        if: matrix.suite == 'page-flip'
+        run: uv run --no-sync pytest --collect-only -q packages/ml-framework/tests tests
