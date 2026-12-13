@@ -22,6 +22,7 @@ from torch import nn
 
 from ml_framework.architectures import baseline_cnn, load_architectures
 from ml_framework.architectures.baseline_cnn import BaselineCNN
+from ml_framework.datasets import LazyImageDataset
 from ml_framework.experiments import (
     AugmentationStage,
     Bootstrap,
@@ -45,6 +46,7 @@ from ml_framework.experiments import runner as run_module
 from ml_framework.item_store import store_item
 from ml_framework.profile import SetName, SplitStrategy, Unit
 from ml_framework.project_store import ProjectStore
+from ml_framework.splits import SplitError
 from ml_framework.testing import write_noise_images
 from ml_framework.training.components import (
     TrainingComponents,
@@ -394,15 +396,239 @@ def test_check_runs_first_unless_the_declaration_turns_it_off(
         assert _run(stores, declaration) == "studied"
 
 
-def test_cross_validation_is_not_run_yet(tmp_path: pathlib.Path) -> None:
-    """Trials on k folds come with #11; nothing is logged before refusing."""
+def _set_paths(
+    stores: tuple[ProjectStore, pathlib.Path, DatasetVariant], *set_names: SetName
+) -> set[pathlib.Path]:
+    """Return where the Item Store keeps every Item of these sets."""
+    _, item_store, variant = stores
+    return {
+        path
+        for set_name in set_names
+        for path in variant.torch_dataset(
+            set_name, item_store_root=item_store, pipeline=str, classes=CLASSES
+        ).image_paths
+    }
+
+
+ReadLog = list[pathlib.Path | str]
+
+
+@pytest.fixture(scope="module")
+def cross_validated(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[tuple[ProjectStore, pathlib.Path, DatasetVariant], StudyResult, ReadLog]:
+    """Two Trials of two folds of one epoch, on CPU.
+
+    Every Item read is logged in order, with markers where the Candidate's
+    retraining starts and ends and where its Test set scoring starts.
+    """
+    stores = _finalize(tmp_path_factory.mktemp("cv"))
+    reads: ReadLog = []
+    getitem = LazyImageDataset.__getitem__
+    retrain = run_module._retrain  # noqa: SLF001
+    score = run_module._score_on_test_set  # noqa: SLF001
+
+    def logged_getitem(self: LazyImageDataset, index: int) -> Any:  # noqa: ANN401
+        reads.append(self.image_paths[index])
+        return getitem(self, index)
+
+    def logged_retrain(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        reads.append("retrain")
+        retrained = retrain(*args, **kwargs)
+        reads.append("retrained")
+        return retrained
+
+    def logged_score(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        reads.append("score")
+        return score(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(LazyImageDataset, "__getitem__", logged_getitem)
+        patch.setattr(run_module, "_retrain", logged_retrain)
+        patch.setattr(run_module, "_score_on_test_set", logged_score)
+        declaration = _declare(
+            stores[2].run_id or "", cross_validation=CrossValidation(k=2)
+        )
+        result = _run(stores, declaration)
+    return stores, result, reads
+
+
+def _by_type(store: ProjectStore) -> dict[str, list[Run]]:
+    by_type: dict[str, list[Run]] = {}
+    for found in _runs(store, "noise-baseline"):
+        by_type.setdefault(found.data.tags["run_type"], []).append(found)
+    return by_type
+
+
+def test_cross_validation_logs_each_folds_metrics_on_its_trial_run(
+    cross_validated: tuple[Any, StudyResult, ReadLog],
+) -> None:
+    """Each fold's curves, best score and best epoch; the Trial scores their mean."""
+    (store, _, _), _result, _reads = cross_validated
+    trials = _by_type(store)["trial"]
+
+    assert len(trials) == 2  # noqa: PLR2004
+    for trial in trials:
+        metrics = trial.data.metrics
+        assert {"fold_0-val_f1", "fold_1-val_f1"} <= set(metrics)
+        assert {"fold_0_best_epoch", "fold_1_best_epoch"} <= set(metrics)
+        folds = [metrics["fold_0_best_val_f1"], metrics["fold_1_best_val_f1"]]
+        assert metrics["best_val_f1"] == pytest.approx(np.mean(folds))
+        assert trial.data.tags["trial_state"] == "COMPLETE"
+
+
+def test_the_candidate_is_retrained_on_every_non_test_record_and_registered(
+    cross_validated: tuple[Any, StudyResult, ReadLog],
+) -> None:
+    """One `candidate` run in the Study, trained on Training + Validation, registered.
+
+    Its one epoch is the median of the folds' best epoch counts.
+    """
+    stores, result, reads = cross_validated
+    store, _, variant = stores
+    by_type = _by_type(store)
+    [study_run] = by_type["study"]
+    [candidate] = by_type["candidate"]
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+
+    assert candidate.info.run_id == result.candidate_run_id
+    assert candidate.data.tags["mlflow.parentRunId"] == result.study_run_id
+    assert candidate.data.tags["trial_number"] == str(result.candidate_trial)
+    assert candidate.data.params["epochs"] == "1"
+    assert candidate.data.params["fold_best_epochs"] == "[0, 0]"
+    assert candidate.data.tags["dataset_run_id"] == variant.run_id
+    assert candidate.info.status == "FINISHED"
+    assert study_run.data.tags["candidate_run_id"] == result.candidate_run_id
+    [version] = client.search_model_versions("name = 'noise-baseline'")
+    assert version.run_id == result.candidate_run_id
+    assert result.candidate_checkpoint.name == "candidate.ckpt"
+    assert result.candidate_checkpoint.is_file()
+    [best] = [
+        t
+        for t in by_type["trial"]
+        if t.data.tags["trial_number"] == str(result.candidate_trial)
+    ]
+    assert best.data.tags["retrained_as"] == result.candidate_run_id
+    retraining = reads[reads.index("retrain") + 1 : reads.index("retrained")]
+    assert set(retraining) == _set_paths(stores, SetName.TRAINING, SetName.VALIDATION)
+    assert len(retraining) == len(set(retraining))  # one epoch
+
+
+def test_the_test_set_is_read_only_to_score_the_candidate(
+    cross_validated: tuple[Any, StudyResult, ReadLog],
+) -> None:
+    """No fold, Trial or retraining reads a Test set Item."""
+    stores, result, reads = cross_validated
+    test = _set_paths(stores, SetName.TEST)
+
+    before = reads[: reads.index("score")]
+    after = reads[reads.index("score") :]
+    assert not test & set(before)
+    assert test <= set(after)
+    assert "test_f1" in result.test_metrics
+
+
+@pytest.mark.parametrize("k", [3, 5])
+def test_a_trial_scores_the_mean_of_its_k_folds(tmp_path: pathlib.Path, k: int) -> None:
+    """Each of k folds is logged; the Trial and the Study score by their mean."""
     stores = _finalize(tmp_path)
     declaration = _declare(
-        stores[2].run_id or "", cross_validation=CrossValidation(k=2), check=False
+        stores[2].run_id or "",
+        cross_validation=CrossValidation(k=k),
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
+        check=False,
     )
 
-    with pytest.raises(NotImplementedError, match="#11"):
+    result = _run(stores, declaration)
+
+    [trial] = _by_type(stores[0])["trial"]
+    folds = [trial.data.metrics[f"fold_{fold}_best_val_f1"] for fold in range(k)]
+    assert f"fold_{k}_best_val_f1" not in trial.data.metrics
+    assert trial.data.metrics["best_val_f1"] == pytest.approx(np.mean(folds))
+    study = optuna.load_study(
+        study_name=f"noise-baseline/{result.study_run_id}",
+        storage=stores[0].optuna_storage,
+    )
+    assert study.best_value == pytest.approx(np.mean(folds))
+    assert len(_by_type(stores[0])["candidate"]) == 1
+
+
+def test_every_fold_and_the_retrained_candidate_start_from_the_same_weights(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fresh weights from the Trial's seed each time: nothing carries between folds."""
+    stores = _finalize(tmp_path)
+    network = run_module._network  # noqa: SLF001
+    initial: list[dict[str, torch.Tensor]] = []
+
+    def recorded(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        model = network(*args, **kwargs)
+        initial.append({k: v.clone() for k, v in model.state_dict().items()})
+        return model
+
+    monkeypatch.setattr(run_module, "_network", recorded)
+    declaration = _declare(
+        stores[2].run_id or "",
+        cross_validation=CrossValidation(k=2),
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
+        check=False,
+    )
+
+    _run(stores, declaration)
+
+    assert len(initial) == 3  # two folds, then the Candidate  # noqa: PLR2004
+    for weights in initial[1:]:
+        assert weights.keys() == initial[0].keys()
+        assert all(torch.equal(weights[k], initial[0][k]) for k in weights)
+
+
+def test_a_cross_validated_trial_can_be_pruned_between_folds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Pruned on the mean of its first fold, it never trains the second."""
+    stores = _finalize(tmp_path)
+    declaration = _declare(
+        stores[2].run_id or "",
+        cross_validation=CrossValidation(k=2),
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
+        check=False,
+    )
+
+    with pytest.raises(NoCandidateError):
+        _run(stores, declaration, _options(pruner=_PruneAll()))
+
+    [trial] = _by_type(stores[0])["trial"]
+    assert trial.data.tags["trial_state"] == "PRUNED"
+    assert "fold_0_best_val_f1" in trial.data.metrics
+    assert "fold_1_best_val_f1" not in trial.data.metrics
+    assert "fold_1-val_f1" not in trial.data.metrics
+
+
+def test_more_folds_than_non_test_groups_are_refused_before_any_run(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Sixteen non-Test Groups can't make seventeen folds."""
+    stores = _finalize(tmp_path)
+    declaration = _declare(
+        stores[2].run_id or "", cross_validation=CrossValidation(k=17), check=False
+    )
+
+    with pytest.raises(SplitError, match="17 folds"):
         _run(stores, declaration)
+
+    client = MlflowClient(tracking_uri=stores[0].tracking_uri)
+    assert client.get_experiment_by_name("noise-baseline") is None
+
+
+@pytest.mark.parametrize(
+    ("fold_best_epochs", "epochs"),
+    [([0], 1), ([0, 2, 5], 3), ([0, 1], 2), ([3, 3, 9, 9], 7)],
+)
+def test_the_candidate_retrains_for_the_median_best_epoch_count_rounded_up(
+    fold_best_epochs: list[int], epochs: int
+) -> None:
+    """Best epochs count from 0, so a fold best at epoch 0 trained 1 epoch."""
+    assert run_module.retrain_epochs(fold_best_epochs) == epochs
 
 
 def test_a_draft_variant_is_not_logged_as_an_input() -> None:

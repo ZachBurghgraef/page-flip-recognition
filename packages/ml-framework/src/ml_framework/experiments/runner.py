@@ -12,9 +12,22 @@ Variant as a dataset input (its Manifest hash as the digest) and a
 hash, the Training Components, the input shape, and the source version the
 Project passes. A Trial also records its point of the Search Space.
 
-When the Study ends, its best Trial is the Candidate. It is scored once on the
-Test set, with a confidence interval that resamples whole Groups, logged as
-an MLflow ONNX model and registered in the Model Registry. Checkpoints of
+With `CrossValidation(k)` declared, each Trial instead trains k times, once
+per fold of the pooled Training and Validation sets (`DatasetVariant.folds`),
+each fold from fresh weights and the Trial's one seed. Each fold's curves are
+logged on the Trial run prefixed `fold_<i>-`, its best score as
+`fold_<i>_best_<objective>` and its best epoch as `fold_<i>_best_epoch`. The
+Trial's score is the mean of its folds' best scores, reported to the pruner
+after each fold, so a Trial can be pruned between folds. The Candidate is then
+the best Trial's hyperparameters retrained once, in a `candidate` run nested in
+the Study run, on every non-Test Record for the median of the folds' best
+epoch counts (rounded up), with no Validation set.
+
+When the Study ends, its best Trial is the Candidate (or, with
+cross-validation, is retrained as it). The Candidate is scored once on the
+Test set, and only then: nothing before reads the Test set. Its score has a
+confidence interval that resamples whole Groups; it is logged as an MLflow
+ONNX model and registered in the Model Registry. Checkpoints of
 the completed Trials that lost are deleted; pruned Trials' stay while the
 declaration keeps them. Every Trial's run record stays.
 
@@ -31,8 +44,10 @@ import contextlib
 import copy
 import dataclasses
 import json
+import math
 import pathlib
 import shutil
+import statistics
 import subprocess
 import tempfile
 import warnings
@@ -53,7 +68,7 @@ from mlflow.models import infer_signature
 from mlflow.utils.mlflow_tags import MLFLOW_PARENT_RUN_ID
 from optuna.trial import TrialState
 from optuna_integration import PyTorchLightningPruningCallback
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
 from ml_framework.experiments.bootstrap import ConfidenceInterval, group_bootstrap
 from ml_framework.experiments.check import check
@@ -68,6 +83,8 @@ from ml_framework.variants import DatasetVariant, VariantStoreError, load_varian
 
 STUDY_RUN = "study"
 TRIAL_RUN = "trial"
+# The run of a Candidate retrained on all non-Test Records after cross-validation.
+CANDIDATE_RUN = "candidate"
 # How a Study or Trial run used its Dataset Variant, as the input's context.
 INPUT_CONTEXT = "experiment"
 DECLARATION_ARTIFACT = "declaration.json"
@@ -80,6 +97,8 @@ ONNX_INPUT, ONNX_OUTPUT, BATCH_AXIS = "features", "outputs", "batch"
 CANDIDATE_TAG = "candidate"
 BEST_CHECKPOINT = "best"
 LAG_CHECKPOINT = "lag"
+# The retrained Candidate's checkpoint, saved when its fixed epochs end.
+CANDIDATE_CHECKPOINT = "candidate"
 GIT_COMMIT_TAG = "mlflow.source.git.commit"
 GIT_DIRTY_TAG = "git_dirty"
 UNKNOWN = "unknown"
@@ -88,6 +107,8 @@ UNKNOWN = "unknown"
 NONDETERMINISTIC = " does not have a deterministic implementation"
 # The Trial user attribute listing the ops that warned so.
 OPS_ATTR = "nondeterministic_ops"
+# The Trial user attribute listing each fold's best epoch, counted from 0.
+FOLD_EPOCHS_ATTR = "fold_best_epochs"
 
 
 class NoCandidateError(RuntimeError):
@@ -148,6 +169,8 @@ class RunOptions:
 class StudyResult:
     """What a Study produced: its run, and its Candidate scored on the Test set.
 
+    `candidate_run_id` is the run the Candidate was trained in: its Trial's,
+    or with cross-validation, the run that retrained it.
     `model_uri` is the registered version, `models:/<Experiment>/<version>`:
     an ONNX model that `mlflow.pyfunc.load_model` or any ONNX runtime loads.
     `candidate_checkpoint` is the Candidate's Lightning checkpoint, kept on
@@ -210,6 +233,10 @@ class _Setting:
     num_outputs: int
     datasets: Mapping[SetName, Dataset]
     options: RunOptions
+    # With cross-validation: each fold's Training and Validation sets, and
+    # every non-Test Record, to retrain the Candidate on. Else empty and None.
+    folds: Sequence[Mapping[SetName, Dataset]] = ()
+    non_test: Dataset | None = None
 
     @property
     def monitor(self) -> str:
@@ -288,7 +315,9 @@ def run(  # noqa: PLR0913 - each argument is a Project's own choice
     Runs `check` first unless `declaration.check` is False, then always
     checks the declaration against its Dataset Variant. Each Trial trains on
     the Training set with `components`, scored by the declared objective on
-    the Validation set; `classes` and `num_outputs` are as for `check`.
+    the Validation set, or with cross-validation, on each of its k folds and
+    scored by their mean; `classes` and `num_outputs` are as for `check`.
+    Raise `SplitError` if the non-Test Records hold fewer Groups than folds.
     Raise `NoCandidateError` if no Trial completes; the Study run is then
     marked failed, as it is if a Trial raises.
     """
@@ -306,9 +335,6 @@ def run(  # noqa: PLR0913 - each argument is a Project's own choice
         msg = f"The Project store holds no run {declaration.dataset_run_id}: {error}"
         raise VariantStoreError(msg) from error
     declaration.validate_variant(variant)
-    if declaration.cross_validation is not None:
-        msg = "Training each Trial on cross-validation folds (#11)"
-        raise NotImplementedError(msg)
 
     pipeline = declaration.data_pipeline.build()
     built = pipeline.build()
@@ -323,7 +349,12 @@ def run(  # noqa: PLR0913 - each argument is a Project's own choice
         )
         for set_name in SetName
     }
-    empty = [str(name) for name, dataset in datasets.items() if len(dataset) == 0]
+    folds, non_test = _cross_validation_sets(
+        declaration, variant, built, item_store_root=item_store_root, classes=classes
+    )
+    # Cross-validation validates on its folds, so needs no Validation set.
+    needed = [name for name in SetName if not (folds and name is SetName.VALIDATION)]
+    empty = [str(name) for name in needed if len(datasets[name]) == 0]
     if empty:
         msg = f"Dataset Variant {variant.spec.name!r} has empty sets: {empty}"
         raise ValueError(msg)
@@ -342,6 +373,8 @@ def run(  # noqa: PLR0913 - each argument is a Project's own choice
         num_outputs=num_outputs,
         datasets=datasets,
         options=options,
+        folds=folds,
+        non_test=non_test,
     )
     study_run_id = client.create_run(
         setting.experiment_id, run_name=f"study-{declaration.name}"
@@ -349,6 +382,52 @@ def run(  # noqa: PLR0913 - each argument is a Project's own choice
     with terminating(client, study_run_id):
         setting.tag_and_log(study_run_id, STUDY_RUN)
         return _run_study(setting, study_run_id)
+
+
+def _cross_validation_sets(
+    declaration: ExperimentDeclaration,
+    variant: DatasetVariant,
+    built: BuiltPipeline,
+    *,
+    item_store_root: pathlib.Path,
+    classes: Sequence[str],
+) -> tuple[list[Mapping[SetName, Dataset]], Dataset | None]:
+    """Return each fold's Training and Validation sets, and every non-Test Record.
+
+    A fold's Training set and the non-Test Records run the training
+    pipeline, with its Augmentations; a fold's Validation set, the
+    evaluation pipeline. Without cross-validation, return `([], None)`.
+    """
+    if declaration.cross_validation is None:
+        return [], None
+    k = declaration.cross_validation.k
+    pipelines = {SetName.TRAINING: built.training, SetName.VALIDATION: built.evaluation}
+    folds = [
+        {
+            set_name: variant.fold_dataset(
+                set_name,
+                k=k,
+                fold=fold,
+                item_store_root=item_store_root,
+                pipeline=pipeline,
+                classes=classes,
+            )
+            for set_name, pipeline in pipelines.items()
+        }
+        for fold in range(k)
+    ]
+    non_test = ConcatDataset(
+        [
+            variant.torch_dataset(
+                set_name,
+                item_store_root=item_store_root,
+                pipeline=built.training,
+                classes=classes,
+            )
+            for set_name in (SetName.TRAINING, SetName.VALIDATION)
+        ]
+    )
+    return folds, non_test
 
 
 def _run_study(setting: _Setting, study_run_id: str) -> StudyResult:
@@ -442,16 +521,114 @@ def _train(
     folder: pathlib.Path,
     hyperparameters: Mapping[str, Any],
 ) -> float:
-    """Fit one Trial's network; return its best Validation set objective value."""
-    options = setting.options
-    L.seed_everything(_trial_seed(setting, trial), workers=True, verbose=False)
+    """Fit one Trial's network; return its Validation set objective value.
+
+    Without cross-validation, that is its best value, and Optuna may prune
+    the Trial after any epoch. With it, the mean of its folds' best values.
+    """
+    ops: list[str] = []
+    try:
+        if not setting.folds:
+            score, _epoch = _fit(
+                setting,
+                trial,
+                run_id,
+                folder=folder,
+                hyperparameters=hyperparameters,
+                datasets=setting.datasets,
+                ops=ops,
+                prefix="",
+            )
+            return score
+        return _cross_validate(
+            setting,
+            trial,
+            run_id,
+            folder=folder,
+            hyperparameters=hyperparameters,
+            ops=ops,
+        )
+    finally:
+        trial.set_user_attr(OPS_ATTR, ops)
+        _tag_reproducibility(setting, run_id, ops)
+
+
+def _cross_validate(  # noqa: PLR0913 - _train's arguments, and its ops
+    setting: _Setting,
+    trial: optuna.Trial,
+    run_id: str,
+    *,
+    folder: pathlib.Path,
+    hyperparameters: Mapping[str, Any],
+    ops: list[str],
+) -> float:
+    """Fit one network per fold; return the mean of their best objective values.
+
+    The running mean is reported to Optuna after each fold, which may prune
+    the Trial before the next. Each fold's best score and best epoch are
+    logged on the Trial run.
+    """
+    client = setting.client
+    scores: list[float] = []
+    epochs: list[int] = []
+    for fold, datasets in enumerate(setting.folds):
+        score, epoch = _fit(
+            setting,
+            trial,
+            run_id,
+            folder=folder / f"fold-{fold}",
+            hyperparameters=hyperparameters,
+            datasets=datasets,
+            ops=ops,
+            prefix=f"fold_{fold}",
+        )
+        scores.append(score)
+        epochs.append(epoch)
+        client.log_metric(run_id, f"fold_{fold}_best_{setting.monitor}", score)
+        client.log_metric(run_id, f"fold_{fold}_best_epoch", epoch)
+        trial.set_user_attr(FOLD_EPOCHS_ATTR, epochs)
+        trial.report(float(np.mean(scores)), step=fold)
+        if trial.should_prune():
+            msg = f"Trial {trial.number} pruned after fold {fold}"
+            raise optuna.TrialPruned(msg)
+    return float(np.mean(scores))
+
+
+def _network(
+    setting: _Setting, hyperparameters: Mapping[str, Any]
+) -> L.LightningModule:
+    """Return a fresh network of the declared Architecture with `hyperparameters`."""
     architecture = setting.declaration.architecture_class()
-    model = architecture(
+    return architecture(
         input_shape=setting.built.output_shape.tensor_shape,
         num_outputs=setting.num_outputs,
         components=setting.components,
         **hyperparameters,
     )
+
+
+def _fit(  # noqa: PLR0913 - one fit: its Trial, run, data, and where it writes
+    setting: _Setting,
+    trial: optuna.Trial,
+    run_id: str,
+    *,
+    folder: pathlib.Path,
+    hyperparameters: Mapping[str, Any],
+    datasets: Mapping[SetName, Dataset],
+    ops: list[str],
+    prefix: str,
+) -> tuple[float, int]:
+    """Fit one network from fresh weights; return its best objective value and epoch.
+
+    The network is seeded with the Trial's seed, so every fold of a Trial
+    starts from the same weights. Its curves are logged on `run_id`, each
+    metric prefixed `<prefix>-` if `prefix` is given. Without a prefix,
+    Optuna may prune the Trial after any epoch. Ops that warned they are
+    nondeterministic are added to `ops`.
+    """
+    options = setting.options
+    L.seed_everything(_trial_seed(setting, trial), workers=True, verbose=False)
+    model = _network(setting, hyperparameters)
     best = ModelCheckpoint(
         dirpath=folder,
         filename=BEST_CHECKPOINT,
@@ -467,46 +644,53 @@ def _train(
         save_top_k=1,
         enable_version_counter=False,
     )
+    callbacks = [
+        best,
+        lag,
+        EarlyStopping(
+            monitor=setting.monitor,
+            mode=setting.mode,
+            patience=setting.declaration.training.early_stopping_patience,
+        ),
+    ]
+    if not prefix:
+        callbacks.append(
+            PyTorchLightningPruningCallback(trial, monitor=setting.monitor)
+        )
     trainer = L.Trainer(
         **{
             "max_epochs": setting.declaration.training.max_epochs,
             "accelerator": options.accelerator,
             "logger": _TrialLogger(
-                tracking_uri=setting.store.tracking_uri, run_id=run_id
+                tracking_uri=setting.store.tracking_uri, run_id=run_id, prefix=prefix
             ),
-            "callbacks": [
-                best,
-                lag,
-                EarlyStopping(
-                    monitor=setting.monitor,
-                    mode=setting.mode,
-                    patience=setting.declaration.training.early_stopping_patience,
-                ),
-                PyTorchLightningPruningCallback(trial, monitor=setting.monitor),
-            ],
+            "callbacks": callbacks,
             "default_root_dir": folder,
             "deterministic": options.deterministic,
             **options.trainer,
         }
     )
     batch_size = _batch_size(setting, hyperparameters)
-    ops: list[str] = []
-    try:
-        with _nondeterministic_ops(ops):
-            trainer.fit(
-                model,
-                train_dataloaders=_loader(
-                    setting, SetName.TRAINING, batch_size, shuffle=True
-                ),
-                val_dataloaders=_loader(setting, SetName.VALIDATION, batch_size),
-            )
-    finally:
-        trial.set_user_attr(OPS_ATTR, ops)
-        _tag_reproducibility(setting, run_id, ops)
+    with _nondeterministic_ops(ops):
+        trainer.fit(
+            model,
+            train_dataloaders=_loader(
+                datasets[SetName.TRAINING], setting, batch_size, shuffle=True
+            ),
+            val_dataloaders=_loader(datasets[SetName.VALIDATION], setting, batch_size),
+        )
     if best.best_model_score is None:
         msg = f"Trial {trial.number} finished training without a {setting.monitor}"
         raise RuntimeError(msg)
-    return float(best.best_model_score)
+    return float(best.best_model_score), _epoch_of(pathlib.Path(best.best_model_path))
+
+
+def _epoch_of(checkpoint: pathlib.Path) -> int:
+    """Return the epoch, counted from 0, a Lightning checkpoint was saved at."""
+    saved = torch.load(
+        checkpoint, map_location="cpu", weights_only=False
+    )  # our own file
+    return int(saved["epoch"])
 
 
 @contextlib.contextmanager
@@ -565,10 +749,10 @@ def _tag_reproducibility(setting: _Setting, run_id: str, ops: Sequence[str]) -> 
 
 
 def _loader(
-    setting: _Setting, set_name: SetName, batch_size: int, *, shuffle: bool = False
+    dataset: Dataset, setting: _Setting, batch_size: int, *, shuffle: bool = False
 ) -> DataLoader:
     return DataLoader(
-        setting.datasets[set_name],
+        dataset,
         batch_size=batch_size,
         shuffle=shuffle,
         num_workers=setting.options.num_workers,
@@ -601,23 +785,33 @@ def _clean_up_checkpoints(
 
 
 def _on_disk(folder: pathlib.Path) -> str:
-    """Return `kept` if `folder` holds a checkpoint, else `none`.
+    """Return `kept` if `folder`, or a fold's folder in it, holds a checkpoint.
+
+    Else `none`.
 
     A Trial pruned at its first validation is stopped before any is saved.
     """
-    return "kept" if any(folder.glob("*.ckpt")) else "none"
+    return "kept" if any(folder.rglob("*.ckpt")) else "none"
 
 
 def _promote(
     setting: _Setting, study_run_id: str, best: optuna.trial.FrozenTrial
 ) -> StudyResult:
-    """Score the best Trial on the Test set and register it as the Candidate."""
+    """Score the Candidate on the Test set and register it.
+
+    The Candidate is the best Trial's network or, with cross-validation, its
+    hyperparameters retrained on every non-Test Record (`_retrain`).
+    """
     client = setting.client
     declaration = setting.declaration
-    run_id = best.user_attrs["mlflow_run_id"]
-    checkpoint = (
-        pathlib.Path(best.user_attrs["checkpoint_dir"]) / f"{BEST_CHECKPOINT}.ckpt"
-    )
+    if setting.folds:
+        run_id, checkpoint = _retrain(setting, study_run_id, best)
+        client.set_tag(best.user_attrs["mlflow_run_id"], "retrained_as", run_id)
+    else:
+        run_id = best.user_attrs["mlflow_run_id"]
+        checkpoint = (
+            pathlib.Path(best.user_attrs["checkpoint_dir"]) / f"{BEST_CHECKPOINT}.ckpt"
+        )
     metrics, interval = _score_on_test_set(setting, checkpoint, best.params)
     objective = f"test_{declaration.study.objective}"
     scores = {
@@ -657,6 +851,79 @@ def _promote(
         test_metrics=metrics,
         test_interval=interval,
     )
+
+
+def retrain_epochs(fold_best_epochs: Sequence[int]) -> int:
+    """Return how many epochs the Candidate retrains for after cross-validation.
+
+    That is the median of the epochs each fold trained to reach its best
+    score (its best epoch, counted from 0, plus 1), rounded up.
+    """
+    return math.ceil(statistics.median(epoch + 1 for epoch in fold_best_epochs))
+
+
+def _retrain(
+    setting: _Setting, study_run_id: str, best: optuna.trial.FrozenTrial
+) -> tuple[str, pathlib.Path]:
+    """Retrain the best Trial's hyperparameters on every non-Test Record.
+
+    It trains from fresh weights with the best Trial's seed, for
+    `retrain_epochs` of its folds' best epochs, with no Validation set, so
+    nothing stops it early. It runs in its own `candidate` run nested in the
+    Study run. Return that run's ID and the checkpoint saved when it ends.
+    """
+    client = setting.client
+    options = setting.options
+    epochs = retrain_epochs(best.user_attrs[FOLD_EPOCHS_ATTR])
+    seed = options.seed + best.number
+    run_id = client.create_run(
+        setting.experiment_id,
+        run_name=f"candidate-trial-{best.number}",
+        tags={MLFLOW_PARENT_RUN_ID: study_run_id, "trial_number": str(best.number)},
+    ).info.run_id
+    folder = setting.store.checkpoints / study_run_id / CANDIDATE_RUN
+    checkpoint = folder / f"{CANDIDATE_CHECKPOINT}.ckpt"
+    with terminating(client, run_id):
+        setting.tag_and_log(run_id, CANDIDATE_RUN)
+        client.set_tag(run_id, "checkpoint_dir", str(folder))
+        for key, value in {
+            **best.params,
+            "trial_seed": seed,
+            "epochs": epochs,
+            FOLD_EPOCHS_ATTR: json.dumps(best.user_attrs[FOLD_EPOCHS_ATTR]),
+        }.items():
+            client.log_param(run_id, key, value)
+        L.seed_everything(seed, workers=True, verbose=False)
+        model = _network(setting, best.params)
+        trainer = L.Trainer(
+            **{
+                "max_epochs": epochs,
+                "accelerator": options.accelerator,
+                "logger": _TrialLogger(
+                    tracking_uri=setting.store.tracking_uri, run_id=run_id
+                ),
+                "enable_checkpointing": False,
+                "default_root_dir": folder,
+                "deterministic": options.deterministic,
+                **options.trainer,
+            }
+        )
+        ops: list[str] = []
+        try:
+            with _nondeterministic_ops(ops):
+                trainer.fit(
+                    model,
+                    train_dataloaders=_loader(
+                        setting.non_test,
+                        setting,
+                        _batch_size(setting, best.params),
+                        shuffle=True,
+                    ),
+                )
+        finally:
+            _tag_reproducibility(setting, run_id, ops)
+        trainer.save_checkpoint(checkpoint)
+    return run_id, checkpoint
 
 
 def _register(
@@ -734,7 +1001,9 @@ def _score_on_test_set(
     model = architecture.load_from_checkpoint(
         checkpoint, map_location=device, components=setting.components
     ).eval()
-    loader = _loader(setting, SetName.TEST, _batch_size(setting, hyperparameters))
+    loader = _loader(
+        setting.datasets[SetName.TEST], setting, _batch_size(setting, hyperparameters)
+    )
     outputs, targets = [], []
     with torch.no_grad():
         for features, labels in loader:

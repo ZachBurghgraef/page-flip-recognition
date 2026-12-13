@@ -262,6 +262,72 @@ def test_the_run_command_runs_a_study_and_registers_its_candidate(
     assert trial.data.params["training_components_hash"] == (TRAINING_COMPONENTS.hash())
 
 
+def test_a_cross_validated_run_logs_folds_and_registers_a_retrained_candidate(
+    frame_grouped: tuple[ProjectStore, pathlib.Path, str],
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`run FILE` with `CrossValidation(k=2)`: one Trial, two folds of one epoch.
+
+    Each fold's metrics are on the Trial run; the one registered Candidate is
+    a `candidate` run that retrained on every non-Test Frame, with no
+    Validation set held out.
+    """
+    store, item_store, run_id = frame_grouped
+    declared = load(EXAMPLE).model_dump(mode="json") | {
+        "dataset_run_id": run_id,
+        "cross_validation": {"k": 2},
+        "study": {"n_trials": 1, "objective": "f1", "direction": "maximize"},
+        "training": {"max_epochs": 1, "early_stopping_patience": 1},
+        "data_pipeline": {
+            "stages": [
+                {"stage": "image_source"},
+                {"stage": "grayscale"},
+                {"stage": "resize", "height": 16, "width": 16},
+                {"stage": "normalize", "mean": 0.5, "std": 0.5},
+            ]
+        },
+    }
+    path = tmp_path / "noise_cv.py"
+    path.write_text(
+        "from page_flip_recognition.experiment import Experiment\n"
+        f"EXPERIMENT = Experiment.model_validate({declared!r})\n"
+    )
+    project_store = ProjectStore(tmp_path / "run-store")
+    shutil.copytree(store.root, project_store.root)
+
+    main(
+        [
+            "run",
+            str(path),
+            "--project-store-root",
+            str(project_store.root),
+            "--item-store-root",
+            str(item_store),
+        ]
+    )
+
+    summary = capsys.readouterr().out.splitlines()[-1]
+    assert summary.startswith(f"{path}: Candidate is Trial 0 (run ")
+    client = MlflowClient(tracking_uri=project_store.tracking_uri)
+    [version] = client.search_model_versions(f"name = '{declared['name']}'")
+    candidate = client.get_run(version.run_id)
+    assert candidate.data.tags["run_type"] == "candidate"
+    assert candidate.data.params["epochs"] == "1"
+    assert "val_f1" not in candidate.data.metrics
+    assert "test_f1" in candidate.data.metrics
+    study = client.get_run(candidate.data.tags["mlflow.parentRunId"])
+    assert study.data.tags["run_type"] == "study"
+    [trial] = [
+        found
+        for found in client.search_runs([candidate.info.experiment_id])
+        if found.data.tags["run_type"] == "trial"
+    ]
+    assert {"fold_0-val_f1", "fold_1-val_f1"} <= set(trial.data.metrics)
+    folds = [trial.data.metrics[f"fold_{fold}_best_val_f1"] for fold in (0, 1)]
+    assert trial.data.metrics["best_val_f1"] == pytest.approx(sum(folds) / 2)
+
+
 def test_page_flips_run_options_are_its_own_choices() -> None:
     """Seeded and deterministic, median-pruned, a 95% interval over 1000 Recordings."""
     options = run_options()
