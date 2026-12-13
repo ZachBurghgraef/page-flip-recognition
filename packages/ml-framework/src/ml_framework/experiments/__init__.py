@@ -7,7 +7,12 @@ Study and registers its Candidate (ADR 0003).
 """
 
 from ml_framework.experiments.bootstrap import ConfidenceInterval, group_bootstrap
-from ml_framework.experiments.check import CheckError, CheckResult, check
+from ml_framework.experiments.check import (
+    CheckError,
+    CheckResult,
+    check,
+    smoke_check,
+)
 from ml_framework.experiments.declaration import (
     DECLARATION_NAME,
     ChoiceBounds,
@@ -68,5 +73,6 @@ __all__ = [
     "load_declaration",
     "metric_choice",
     "run",
+    "smoke_check",
     "source_tags",
 ]

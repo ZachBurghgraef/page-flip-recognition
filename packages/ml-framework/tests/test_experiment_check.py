@@ -31,6 +31,7 @@ from ml_framework.experiments import (
     TrainingSettings,
     VariantMismatchError,
     check,
+    smoke_check,
 )
 from ml_framework.item_store import store_item
 from ml_framework.profile import SetName, SplitStrategy, Unit
@@ -272,3 +273,52 @@ def test_check_builds_within_the_narrowed_search_space(
     result = _check(stores, _declare(run_id, ChannelsNet.name, search_space=narrowed))
 
     assert result.output_shape == (2, 1)
+
+
+class WordWidthNet(ChannelsNet):
+    """Offers a width no layer can take, so building raises TypeError."""
+
+    name = "test_word_width_net"
+    search_space = SearchSpace(channels=Choice(["one"]))
+
+
+@pytest.fixture
+def two_items(tmp_path: pathlib.Path) -> list[pathlib.Path]:
+    """Two 40x30 noise images, with no Dataset Variant or store."""
+    return write_noise_images(tmp_path, ["a.jpg", "b.jpg"], size=(40, 30))
+
+
+def test_smoke_check_needs_no_dataset_variant(two_items: list[pathlib.Path]) -> None:
+    """Its run ID names no store: only the Items given are read."""
+    result = smoke_check(_declare("0" * 32), two_items, num_outputs=2)
+
+    assert result == CheckResult(
+        input_shape=(1, 16, 16), batch_shape=(2, 1, 16, 16), output_shape=(2, 2)
+    )
+
+
+def test_smoke_check_reports_any_build_error_as_a_check_error(
+    two_items: list[pathlib.Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A TypeError from building the network too, naming the point built."""
+    monkeypatch.setitem(ARCHITECTURES, WordWidthNet.name, WordWidthNet)
+
+    with pytest.raises(CheckError, match=r"at \{'channels': 'one'\}"):
+        smoke_check(_declare("0" * 32, WordWidthNet.name), two_items, num_outputs=1)
+
+
+def test_smoke_check_reports_an_item_the_pipeline_cannot_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    """An Item that isn't an image fails the training variant first."""
+    item = tmp_path / "not-an-image.jpg"
+    item.write_text("text")
+
+    with pytest.raises(CheckError, match="training variant failed"):
+        smoke_check(_declare("0" * 32), [item], num_outputs=1)
+
+
+def test_smoke_check_needs_an_item() -> None:
+    """No Items is no batch."""
+    with pytest.raises(CheckError, match="at least one Item"):
+        smoke_check(_declare("0" * 32), [], num_outputs=1)

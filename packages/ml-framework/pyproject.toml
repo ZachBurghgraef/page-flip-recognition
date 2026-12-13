@@ -41,6 +41,7 @@ build-backend = "uv_build"
 testpaths = ["tests"]
 markers = [
     "gpu: needs a CUDA device, and skips without one; `pytest -m gpu` runs only these",
+    "integration: needs real data or a finalized Dataset Variant; CI deselects it",
 ]
 
 [tool.ruff]
