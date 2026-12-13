@@ -676,7 +676,7 @@ def _register(
     Components and exported to ONNX with a dynamic batch axis, so any ONNX
     runtime loads it for any batch size: no pickle, no ML Framework. Its
     signature comes from one real Test set example; no input example is
-    stored, as one Frame would outweigh the model. Its environment lists only
+    stored, as one Item would outweigh the model. Its environment lists only
     `CANDIDATE_REQUIREMENTS`, pinned, and MLflow, so it installs anywhere.
     The registered model is named after the Experiment; each Study adds a
     version. It is saved and logged through the client, so MLflow's global
