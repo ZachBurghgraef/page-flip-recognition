@@ -60,6 +60,9 @@ environments = ["sys_platform == 'linux'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "gpu: needs a CUDA device, and skips without one; `pytest -m gpu` runs only these",
+]
 
 [tool.ruff]
 target-version = "py312"

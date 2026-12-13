@@ -7,6 +7,7 @@ and `check` through page-flip's classes and outputs on a noise variant.
 """
 
 import json
+import os
 import pathlib
 import shutil
 
@@ -262,10 +263,38 @@ def test_the_run_command_runs_a_study_and_registers_its_candidate(
 
 
 def test_page_flips_run_options_are_its_own_choices() -> None:
-    """Seeded, median-pruned, a 95% interval over 1000 Recording resamples."""
+    """Seeded and deterministic, median-pruned, a 95% interval over 1000 Recordings."""
     options = run_options()
 
     assert options.seed == 0
+    assert options.deterministic is True
+    assert isinstance(options.sampler, optuna.samplers.TPESampler)
+    assert options.sampler_seed == options.bootstrap.seed == 0
     assert isinstance(options.pruner, optuna.pruners.MedianPruner)
     assert (options.bootstrap.resamples, options.bootstrap.confidence) == (1000, 0.95)
     assert len(options.source_tags["mlflow.source.git.commit"]) == 40  # noqa: PLR2004
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (None, "expandable_segments:True"),
+        ("max_split_size_mb:64", "max_split_size_mb:64"),
+    ],
+)
+def test_the_command_line_lets_cuda_grow_its_memory_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    before: str | None,
+    after: str,
+) -> None:
+    """Expandable segments unless a person set the allocator up themselves."""
+    if before is None:
+        monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    else:
+        monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", before)
+
+    main(["schema"])
+    capsys.readouterr()
+
+    assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == after

@@ -1,5 +1,6 @@
 """`run()`: a Study of Trials on a fixture variant, in a temporary Project store."""
 
+import dataclasses
 import json
 import pathlib
 import subprocess
@@ -17,10 +18,12 @@ import torch
 import yaml
 from mlflow import MlflowClient
 from mlflow.entities import Run
+from torch import nn
 
-from ml_framework.architectures import load_architectures
+from ml_framework.architectures import baseline_cnn, load_architectures
 from ml_framework.architectures.baseline_cnn import BaselineCNN
 from ml_framework.experiments import (
+    AugmentationStage,
     Bootstrap,
     ChoiceBounds,
     CrossValidation,
@@ -65,14 +68,21 @@ SEVENTY_TEN_TWENTY = SplitStrategy(
     },
 )
 SOURCE_TAGS = {"mlflow.source.git.commit": "f" * 40, "git_dirty": "false"}
+# A test's GPU cases: they run where CUDA is (`pytest -m gpu`), else skip.
+NEEDS_GPU = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
+]
 
 
 def _options(**changes: Any) -> RunOptions:  # noqa: ANN401
     return RunOptions(
         **{
             "seed": 0,
+            "deterministic": True,
             "batch_size": 16,
             "sampler": optuna.samplers.TPESampler(seed=0),
+            "sampler_seed": 0,
             "pruner": optuna.pruners.NopPruner(),
             "bootstrap": Bootstrap(resamples=20, confidence=0.95, seed=0),
             "source_tags": SOURCE_TAGS,
@@ -639,14 +649,26 @@ def test_lag_is_written_every_lag_every_epochs_epochs(tmp_path: pathlib.Path) ->
 
 
 @pytest.mark.parametrize(
-    "choice", ["seed", "batch_size", "sampler", "pruner", "bootstrap", "source_tags"]
+    "choice",
+    [
+        "seed",
+        "deterministic",
+        "batch_size",
+        "sampler",
+        "sampler_seed",
+        "pruner",
+        "bootstrap",
+        "source_tags",
+    ],
 )
 def test_every_policy_choice_is_the_projects_to_make(choice: str) -> None:
     """RunOptions has no default for any of them (ADR 0005)."""
     fields = {
         "seed": 0,
+        "deterministic": True,
         "batch_size": 16,
         "sampler": optuna.samplers.RandomSampler(),
+        "sampler_seed": None,
         "pruner": optuna.pruners.NopPruner(),
         "bootstrap": Bootstrap(resamples=10, confidence=0.9, seed=0),
         "source_tags": {},
@@ -655,3 +677,166 @@ def test_every_policy_choice_is_the_projects_to_make(choice: str) -> None:
 
     with pytest.raises(TypeError, match=choice):
         RunOptions(**fields)
+
+
+def _augmenting(run_id: str) -> ExperimentDeclaration:
+    """`_declare`, with random Augmentations in its Data Pipeline."""
+    return _declare(
+        run_id,
+        data_pipeline=DataPipelineDeclaration(
+            stages=(
+                ImageSourceStage(),
+                GrayscaleStage(),
+                ResizeStage(height=16, width=16),
+                AugmentationStage(transform="Rotate", params={"limit": 90, "p": 0.5}),
+                AugmentationStage(transform="HorizontalFlip", params={"p": 0.5}),
+                NormalizeStage(mean=0.5, std=0.5),
+            )
+        ),
+        training=TrainingSettings(max_epochs=2, early_stopping_patience=2),
+    )
+
+
+def _weights(result: StudyResult) -> dict[str, torch.Tensor]:
+    checkpoint = torch.load(
+        result.candidate_checkpoint, map_location="cpu", weights_only=False
+    )
+    return checkpoint["state_dict"]
+
+
+def _losses(store: ProjectStore, result: StudyResult) -> list[list[float]]:
+    """Each Trial's Training and Validation set loss per epoch, in Trial order."""
+    client = MlflowClient(tracking_uri=store.tracking_uri)
+    trials = sorted(
+        (
+            found
+            for found in _runs(store, "noise-baseline")
+            if found.data.tags.get("mlflow.parentRunId") == result.study_run_id
+        ),
+        key=lambda found: int(found.data.tags["trial_number"]),
+    )
+    return [
+        [
+            metric.value
+            for name in ("train_loss", "val_loss")
+            for metric in client.get_metric_history(found.info.run_id, name)
+        ]
+        for found in trials
+    ]
+
+
+@pytest.mark.parametrize("accelerator", ["cpu", pytest.param("gpu", marks=NEEDS_GPU)])
+def test_one_seed_trains_the_same_candidate_bit_for_bit(
+    tmp_path: pathlib.Path, accelerator: str
+) -> None:
+    """Two Studies from one RunOptions give equal losses, weights and scores.
+
+    On CPU this catches randomness the seed doesn't reach: Augmentations,
+    loader workers, shuffling, the sampler. CUDA kernels that aren't
+    deterministic only show on a GPU, in the `gpu` case.
+    """
+    stores = _finalize(tmp_path)
+    declaration = _augmenting(stores[2].run_id or "")
+    options = _options(accelerator=accelerator, num_workers=2)
+
+    first, second = (_run(stores, declaration, options) for _ in range(2))
+
+    losses = _losses(stores[0], first)
+    assert all(losses)
+    assert losses == _losses(stores[0], second)
+    a, b = _weights(first), _weights(second)
+    assert [key for key in a if not torch.equal(a[key], b[key])] == []
+    assert first.test_metrics == second.test_metrics
+    assert first.test_interval == second.test_interval
+
+
+def test_every_run_records_its_seed_and_that_it_reproduces(
+    study: tuple[Any, StudyResult],
+) -> None:
+    """Each run logs the seed and determinism asked for, and is tagged reproducible.
+
+    The Study run also logs how it searched and scored: sampler, pruner, bootstrap.
+    """
+    (store, _, _), _result = study
+    runs = _runs(store, "noise-baseline")
+
+    for found in runs:
+        assert found.data.params["seed"] == "0"
+        assert found.data.params["deterministic"] == "true"
+        assert found.data.tags["reproducible"] == "true"
+        assert found.data.tags["nondeterministic_ops"] == "none"
+        assert found.data.tags["device"] == "cpu"
+        assert found.data.tags["torch_version"] == torch.__version__
+    [study_run] = [found for found in runs if found.data.tags["run_type"] == "study"]
+    assert {
+        key: study_run.data.params[key]
+        for key in (
+            "sampler",
+            "sampler_seed",
+            "pruner",
+            "bootstrap_resamples",
+            "bootstrap_confidence",
+            "bootstrap_seed",
+        )
+    } == {
+        "sampler": "TPESampler",
+        "sampler_seed": "0",
+        "pruner": "NopPruner",
+        "bootstrap_resamples": "20",
+        "bootstrap_confidence": "0.95",
+        "bootstrap_seed": "0",
+    }
+    assert "sampler" not in {
+        key for found in runs if found is not study_run for key in found.data.params
+    }
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "deterministic", "benchmark", "ops"),
+    [
+        ("cpu", False, False, "unchecked"),
+        ("cpu", True, True, "none"),
+        pytest.param(
+            "gpu", "warn", False, "adaptive_avg_pool2d_backward_cuda", marks=NEEDS_GPU
+        ),
+    ],
+)
+def test_a_run_that_may_not_reproduce_is_tagged_so(  # noqa: PLR0913 - parametrized
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    accelerator: str,
+    deterministic: bool | str,
+    benchmark: bool,
+    ops: str,
+) -> None:
+    """Not deterministic, letting cuDNN benchmark, or "warn" with an op that has none.
+
+    Under "warn", PyTorch's own adaptive pool, which has no deterministic CUDA
+    backward, is named on the Trial and the Study.
+    """
+    monkeypatch.setattr(baseline_cnn, "AdaptiveAvgPool2d", nn.AdaptiveAvgPool2d)
+    # The Trainer sets cuDNN's benchmark for the whole process; restore it after.
+    monkeypatch.setattr(
+        torch.backends.cudnn, "benchmark", torch.backends.cudnn.benchmark
+    )
+    stores = _finalize(tmp_path)
+    options = _options(accelerator=accelerator, deterministic=deterministic)
+    options = dataclasses.replace(
+        options, trainer={**options.trainer, "benchmark": benchmark}
+    )
+
+    _run(stores, _declare(stores[2].run_id or ""), options)
+
+    runs = _runs(stores[0], "noise-baseline")
+    assert {found.data.tags["reproducible"] for found in runs} == {"false"}
+    assert {found.data.tags["nondeterministic_ops"] for found in runs} == {ops}
+    assert {found.data.tags["cudnn_benchmark"] for found in runs} == {
+        str(benchmark).lower()
+    }
+
+
+def test_determinism_is_chosen_only_through_its_own_field() -> None:
+    """Passing it among the Trainer's arguments too would hide which one wins."""
+    with pytest.raises(ValueError, match="its own RunOptions field"):
+        _options(trainer={"deterministic": False})

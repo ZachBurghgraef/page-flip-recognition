@@ -4,6 +4,7 @@ import optuna
 import pytest
 import torch
 
+from ml_framework.architectures import baseline_cnn
 from ml_framework.architectures.baseline_cnn import BaselineCNN
 from ml_framework.pipelines import (
     Channels,
@@ -96,3 +97,19 @@ def test_its_search_space_can_be_sampled_with_a_fixed_trial() -> None:
 
     assert sampled == point
     assert model.hparams.hidden_size == point["hidden_size"]
+
+
+@pytest.mark.parametrize("size", [(16, 16), (8, 8), (2, 2), (13, 21), (5, 3)])
+def test_its_pool_averages_the_same_windows_as_torchs_adaptive_pool(
+    size: tuple[int, int],
+) -> None:
+    """Bit for bit when the size divides evenly into 8x8, to float error otherwise."""
+    features = torch.randn(2, 4, *size)
+
+    ours = baseline_cnn.AdaptiveAvgPool2d((8, 8))(features)
+    torchs = torch.nn.AdaptiveAvgPool2d((8, 8))(features)
+
+    if size[0] % 8 == 0 and size[1] % 8 == 0:
+        assert torch.equal(ours, torchs)
+    else:
+        torch.testing.assert_close(ours, torchs)

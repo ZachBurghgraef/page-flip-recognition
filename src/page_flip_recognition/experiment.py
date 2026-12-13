@@ -17,6 +17,7 @@ Schema a web client can build declarations from.
 
 import argparse
 import json
+import os
 import pathlib
 import sys
 from collections.abc import Sequence
@@ -67,22 +68,31 @@ class Experiment(ExperimentDeclaration):
 
 
 PROJECT = Experiment.model_fields["project"].default
+CUDA_ALLOC_CONF = "PYTORCH_CUDA_ALLOC_CONF"
+
+
+# The one seed of page-flip's Studies: weights, data order and Augmentations,
+# the sampler and the bootstrap.
+SEED = 0
 
 
 def run_options() -> RunOptions:
     """Return how page-flip runs a Study: page-flip's choices, not the Framework's.
 
-    Seeded at 0, with Optuna's TPE sampler and median pruner; batches of 32
-    when the Search Space doesn't tune them; four loader workers; a 95%
-    interval from 1000 resamples of whole Recordings; and the repo's git
-    commit.
+    Seeded at `SEED` and deterministic, so a Study run again on the same
+    machine trains the same weights; Optuna's TPE sampler and median pruner;
+    batches of 32 when the Search Space doesn't tune them; four loader
+    workers; a 95% interval from 1000 resamples of whole Recordings; and the
+    repo's git commit.
     """
     return RunOptions(
-        seed=0,
+        seed=SEED,
+        deterministic=True,
         batch_size=32,
-        sampler=optuna.samplers.TPESampler(seed=0),
+        sampler=optuna.samplers.TPESampler(seed=SEED),
+        sampler_seed=SEED,
         pruner=optuna.pruners.MedianPruner(),
-        bootstrap=Bootstrap(resamples=1000, confidence=0.95, seed=0),
+        bootstrap=Bootstrap(resamples=1000, confidence=0.95, seed=SEED),
         source_tags=source_tags(paths.REPO_ROOT),
         num_workers=4,
     )
@@ -147,6 +157,11 @@ def load(path: pathlib.Path) -> ExperimentDeclaration:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Check or run declaration files, or print the JSON Schema."""
+    # Deterministic CUDA kernels need more scratch memory, and a batch-64
+    # Trial of 512x512 Frames then fragments an 8 GB card into running out.
+    # Expandable segments let the allocator grow blocks instead. It must be
+    # set before anything touches CUDA, and a person's own setting wins.
+    os.environ.setdefault(CUDA_ALLOC_CONF, "expandable_segments:True")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     check_command = commands.add_parser("check", help="pass one real batch forward")

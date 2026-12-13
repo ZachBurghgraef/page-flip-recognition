@@ -18,11 +18,17 @@ an MLflow ONNX model and registered in the Model Registry. Checkpoints of
 the completed Trials that lost are deleted; pruned Trials' stay while the
 declaration keeps them. Every Trial's run record stays.
 
-How the Study runs (seed, sampler, pruner, bootstrap, source tags,
-accelerator, workers, extra Trainer settings) is the Project's choice,
-passed as `RunOptions`; the Framework sets none of the policy.
+How the Study runs (seed, determinism, sampler, pruner, bootstrap, source
+tags, accelerator, workers, extra Trainer settings) is the Project's choice,
+passed as `RunOptions`; the Framework sets none of the policy. Every run logs
+its seed and whether it trained deterministically, and is tagged
+`reproducible`: `true` only if training again from its seed, with the same
+software on the same device (its `torch_version`, `cuda_version`,
+`cudnn_version` and `device` tags), gives the same weights bit for bit.
 """
 
+import contextlib
+import copy
 import dataclasses
 import json
 import pathlib
@@ -30,8 +36,8 @@ import shutil
 import subprocess
 import tempfile
 import warnings
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import Any, Literal
 
 import lightning as L
 import mlflow.onnx
@@ -53,7 +59,7 @@ from ml_framework.experiments.bootstrap import ConfidenceInterval, group_bootstr
 from ml_framework.experiments.check import check
 from ml_framework.experiments.declaration import ExperimentDeclaration
 from ml_framework.manifest import effective_groups
-from ml_framework.pipelines import BuiltPipeline, DataPipeline
+from ml_framework.pipelines import BuiltPipeline, DataPipeline, StageKind
 from ml_framework.profile import SetName
 from ml_framework.project_store import ProjectStore
 from ml_framework.tracking import terminating
@@ -77,6 +83,11 @@ LAG_CHECKPOINT = "lag"
 GIT_COMMIT_TAG = "mlflow.source.git.commit"
 GIT_DIRTY_TAG = "git_dirty"
 UNKNOWN = "unknown"
+# How PyTorch words the warning `use_deterministic_algorithms(True,
+# warn_only=True)` gives for an op with no deterministic implementation.
+NONDETERMINISTIC = " does not have a deterministic implementation"
+# The Trial user attribute listing the ops that warned so.
+OPS_ATTR = "nondeterministic_ops"
 
 
 class NoCandidateError(RuntimeError):
@@ -97,22 +108,40 @@ class RunOptions:
     """How a Study runs: every choice that is policy, the Project makes.
 
     `batch_size` is used when the Search Space doesn't tune it. `seed` seeds
-    each Trial's weights (plus its number). `sampler` and `pruner` are
-    Optuna's: a pruner that never prunes is `optuna.pruners.NopPruner()`.
+    each Trial, plus its number: its weights, the order and Augmentations of
+    its Training set, and dropout. `deterministic` is Lightning's
+    `Trainer(deterministic=...)`: True makes CUDA ops deterministic and fails
+    a Trial on an op that has no deterministic implementation; "warn" runs
+    such an op and tags the Trial with it; False lets cuDNN choose faster
+    algorithms whose results differ in the last bits from run to run.
+    `sampler` and `pruner` are Optuna's: a pruner that never prunes is
+    `optuna.pruners.NopPruner()`. Each Study starts from a copy of `sampler`,
+    so the same RunOptions runs the same Study twice. `sampler_seed` is the
+    seed `sampler` was built with, or None if it wasn't seeded: Optuna's
+    samplers don't expose it, so it is given here to be logged.
     `source_tags` are set on every run to say which code ran, as
     `source_tags(repo)` gives them. `trainer` holds further Lightning
-    `Trainer` arguments, such as `limit_train_batches`.
+    `Trainer` arguments, such as `limit_train_batches`, but not
+    `deterministic`.
     """
 
     seed: int
+    deterministic: bool | Literal["warn"]
     batch_size: int
     sampler: optuna.samplers.BaseSampler
+    sampler_seed: int | None
     pruner: optuna.pruners.BasePruner
     bootstrap: Bootstrap
     source_tags: Mapping[str, str]
     accelerator: str = "auto"
     num_workers: int = 0
     trainer: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Refuse `deterministic` in `trainer`: it has its own field."""
+        if "deterministic" in self.trainer:
+            msg = "Pass deterministic as its own RunOptions field, not in trainer"
+            raise ValueError(msg)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -200,6 +229,7 @@ class _Setting:
             "dataset_run_id": declaration.dataset_run_id,
             "architecture": str(declaration.architecture),
             **self.options.source_tags,
+            **_software_and_device(self.options.accelerator),
         }.items():
             self.client.set_tag(run_id, key, value)
         self.client.log_inputs(
@@ -215,8 +245,21 @@ class _Setting:
             "pipeline_hash": self.pipeline.hash,
             "training_components_hash": self.components.hash(),
             "seed": str(self.options.seed),
+            "deterministic": str(self.options.deterministic).lower(),
         }.items():
             self.client.log_param(run_id, key, value)
+
+
+def _software_and_device(accelerator: str) -> dict[str, str]:
+    """Return what a run trains with: bit-for-bit results hold only on the same."""
+    device = _device(accelerator)
+    on_gpu = device.type == "cuda"
+    return {
+        "torch_version": torch.__version__,
+        "cuda_version": str(torch.version.cuda),
+        "cudnn_version": str(torch.backends.cudnn.version()),
+        "device": torch.cuda.get_device_name(device) if on_gpu else "cpu",
+    }
 
 
 class _TrialLogger(MLFlowLogger):
@@ -313,23 +356,42 @@ def _run_study(setting: _Setting, study_run_id: str) -> StudyResult:
     options = setting.options
     study_name = f"{declaration.name}/{study_run_id}"
     setting.client.set_tag(study_run_id, "optuna_study_name", study_name)
+    for key, value in _study_params(options).items():
+        setting.client.log_param(study_run_id, key, value)
     study = optuna.create_study(
         study_name=study_name,
         storage=setting.store.optuna_storage,
         direction=declaration.study.direction,
-        sampler=options.sampler,
+        sampler=copy.deepcopy(options.sampler),
         pruner=options.pruner,
     )
-    study.optimize(
-        lambda trial: _run_trial(setting, study_run_id, trial),
-        n_trials=declaration.study.n_trials,
-    )
+    try:
+        study.optimize(
+            lambda trial: _run_trial(setting, study_run_id, trial),
+            n_trials=declaration.study.n_trials,
+        )
+    finally:
+        ops = [op for t in study.trials for op in t.user_attrs.get(OPS_ATTR, [])]
+        _tag_reproducibility(setting, study_run_id, ops)
     if not study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)):
         msg = f"No Trial of Experiment {declaration.name!r} completed"
         raise NoCandidateError(msg)
     best = study.best_trial
     _clean_up_checkpoints(setting, study.trials, best.number)
     return _promote(setting, study_run_id, best)
+
+
+def _study_params(options: RunOptions) -> dict[str, str]:
+    """Return how the Study searched and scored, as the Study run's params."""
+    bootstrap = options.bootstrap
+    return {
+        "sampler": type(options.sampler).__name__,
+        "sampler_seed": str(options.sampler_seed).lower(),
+        "pruner": type(options.pruner).__name__,
+        "bootstrap_resamples": str(bootstrap.resamples),
+        "bootstrap_confidence": str(bootstrap.confidence),
+        "bootstrap_seed": str(bootstrap.seed),
+    }
 
 
 def _run_trial(setting: _Setting, study_run_id: str, trial: optuna.Trial) -> float:
@@ -365,7 +427,7 @@ def _run_trial(setting: _Setting, study_run_id: str, trial: optuna.Trial) -> flo
 
 
 def _trial_seed(setting: _Setting, trial: optuna.Trial) -> int:
-    """Return the seed of one Trial's weights: the Project's seed plus its number."""
+    """Return the seed of one Trial: the Project's seed plus its number."""
     return setting.options.seed + trial.number
 
 
@@ -423,19 +485,83 @@ def _train(
                 PyTorchLightningPruningCallback(trial, monitor=setting.monitor),
             ],
             "default_root_dir": folder,
+            "deterministic": options.deterministic,
             **options.trainer,
         }
     )
     batch_size = _batch_size(setting, hyperparameters)
-    trainer.fit(
-        model,
-        train_dataloaders=_loader(setting, SetName.TRAINING, batch_size, shuffle=True),
-        val_dataloaders=_loader(setting, SetName.VALIDATION, batch_size),
-    )
+    ops: list[str] = []
+    try:
+        with _nondeterministic_ops(ops):
+            trainer.fit(
+                model,
+                train_dataloaders=_loader(
+                    setting, SetName.TRAINING, batch_size, shuffle=True
+                ),
+                val_dataloaders=_loader(setting, SetName.VALIDATION, batch_size),
+            )
+    finally:
+        trial.set_user_attr(OPS_ATTR, ops)
+        _tag_reproducibility(setting, run_id, ops)
     if best.best_model_score is None:
         msg = f"Trial {trial.number} finished training without a {setting.monitor}"
         raise RuntimeError(msg)
     return float(best.best_model_score)
+
+
+@contextlib.contextmanager
+def _nondeterministic_ops(ops: list[str]) -> Iterator[None]:
+    """Add to `ops` each op that warned it has no deterministic implementation.
+
+    Only `deterministic="warn"` gives such warnings. Every warning caught is
+    shown again afterwards, each such op's once; only once the warnings are
+    no longer caught, or showing one would catch it again.
+    """
+    caught: list[warnings.WarningMessage] = []
+    try:
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.filterwarnings("always", message=f".*{NONDETERMINISTIC}")
+            caught = recorded
+            yield
+    finally:
+        for warning in caught:
+            message = str(warning.message)
+            if NONDETERMINISTIC in message:
+                op = message.split(NONDETERMINISTIC, 1)[0]
+                if op in ops:
+                    continue
+                ops.append(op)
+            warnings.showwarning(
+                warning.message, warning.category, warning.filename, warning.lineno
+            )
+
+
+def _tag_reproducibility(setting: _Setting, run_id: str, ops: Sequence[str]) -> None:
+    """Tag whether training again from the run's seed gives the same weights.
+
+    It does if PyTorch used deterministic algorithms throughout, cuDNN didn't
+    benchmark its pick of them, and every Augmentation can be reseeded. What
+    is read is PyTorch's own setting, as the Trainer left it, not the one
+    asked for. `nondeterministic_ops` names the ops that ran without a
+    deterministic implementation under "warn"; without determinism, none
+    are checked.
+    """
+    checked = torch.are_deterministic_algorithms_enabled()
+    benchmarked = torch.backends.cudnn.benchmark
+    unseeded = [
+        stage.name
+        for stage in setting.built.stages
+        if stage.kind == StageKind.AUGMENTATION and stage.reseed is None
+    ]
+    reproducible = checked and not benchmarked and not ops and not unseeded
+    found = ",".join(sorted(set(ops))) or "none"
+    for key, value in {
+        "reproducible": str(reproducible).lower(),
+        "nondeterministic_ops": found if checked else "unchecked",
+        "cudnn_benchmark": str(benchmarked).lower(),
+        "unseeded_augmentations": ",".join(unseeded) or "none",
+    }.items():
+        setting.client.set_tag(run_id, key, value)
 
 
 def _loader(
