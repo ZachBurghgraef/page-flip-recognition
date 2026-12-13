@@ -1,5 +1,6 @@
 """A Data Pipeline computes its output shape from its versioned Pipeline Stages."""
 
+import dataclasses
 import json
 import pathlib
 import pickle
@@ -297,3 +298,68 @@ def test_an_image_shape_converts_to_a_channels_first_tensor_shape() -> None:
 
     assert shape.tensor_shape == (3, 24, 40)
     assert all(type(size) is int for size in shape.tensor_shape)
+
+
+def _rotating() -> DataPipeline:
+    return DataPipeline(
+        [
+            image_source(),
+            resize(height=24, width=40),
+            albumentations_stage(
+                A.Rotate, kind=StageKind.AUGMENTATION, version=1, limit=90, p=1.0
+            ),
+            normalize(mean=0.5, std=0.5),
+        ]
+    )
+
+
+def test_augmentations_follow_torchs_seed_in_this_process(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The same torch seed augments the same way, a new one differently."""
+    [item] = write_noise_images(tmp_path, ["item.jpg"], size=(83, 61))
+
+    def draws(seed: int) -> list[torch.Tensor]:
+        built = _rotating().build()
+        torch.manual_seed(seed)
+        return [built.training(item) for _ in range(3)]
+
+    first, again, other = draws(1), draws(1), draws(2)
+
+    assert all(torch.equal(a, b) for a, b in zip(first, again, strict=True))
+    assert not torch.equal(first[0], other[0])
+    assert not torch.equal(first[0], first[1])  # draws go on, not restart
+
+
+def test_each_loader_worker_augments_from_its_own_seed(tmp_path: pathlib.Path) -> None:
+    """Two workers reading the same Item differ; the same seed repeats both."""
+    [item] = write_noise_images(tmp_path, ["item.jpg"], size=(83, 61))
+    dataset = LazyImageDataset([item, item], [0, 0], _rotating().build().training)
+
+    def batches() -> list[torch.Tensor]:
+        torch.manual_seed(0)
+        loader = DataLoader(dataset, batch_size=1, num_workers=2)
+        return [features for features, _labels in loader]
+
+    first, again = batches(), batches()
+
+    assert not torch.equal(first[0], first[1])
+    assert all(torch.equal(a, b) for a, b in zip(first, again, strict=True))
+
+
+def test_each_augmentation_gets_a_seed_of_its_own(tmp_path: pathlib.Path) -> None:
+    """Two identical stages from one torch seed don't draw in lockstep."""
+    [item] = write_noise_images(tmp_path, ["item.jpg"], size=(83, 61))
+    seeds: list[int] = []
+    mirror = albumentations_stage(
+        A.HorizontalFlip, kind=StageKind.AUGMENTATION, version=1, p=0.5
+    )
+    recorded = dataclasses.replace(mirror, reseed=seeds.append)
+    built = DataPipeline(
+        [image_source(), resize(height=24, width=40), recorded, recorded]
+    ).build()
+
+    torch.manual_seed(0)
+    built.training(item)
+
+    assert len(seeds) == len(set(seeds)) == 2  # noqa: PLR2004

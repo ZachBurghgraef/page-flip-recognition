@@ -71,7 +71,9 @@ class PipelineStage:
     returns a blank decoded Item of a given height and width: the pipeline runs
     blank Items of two sizes to compute its output shape without data.
     An AUGMENTATION may give `run_always`, which applies it with certainty, so
-    the shape check at build time can't miss a stage that skipped by chance.
+    the shape check at build time can't miss a stage that skipped by chance,
+    and `reseed`, which restarts its random draws from a seed, so a seeded run
+    augments the same way every time (`BuiltPipeline.training`).
     """
 
     name: str
@@ -83,6 +85,9 @@ class PipelineStage:
         default=None, compare=False
     )
     run_always: Callable[[np.ndarray], np.ndarray] | None = dataclasses.field(
+        default=None, compare=False
+    )
+    reseed: Callable[[int], None] | None = dataclasses.field(
         default=None, compare=False
     )
 
@@ -159,6 +164,9 @@ def albumentations_stage(
         params=params,
         run=_RunTransform(built),
         run_always=_RunTransform(always),
+        # Albumentations transforms draw from generators of their own, which
+        # no global seed reaches.
+        reseed=built.set_random_seed,
     )
 
 
@@ -222,10 +230,32 @@ class BuiltPipeline:
 
     output_shape: ImageShape
     stages: tuple[PipelineStage, ...]
+    # The torch seed this process last reseeded the Augmentations from.
+    _seeded_from: list[int] = dataclasses.field(
+        default_factory=list, init=False, compare=False, repr=False
+    )
 
     def training(self, path: pathlib.Path) -> torch.Tensor:
-        """Run every stage, Augmentations included: the variant that fits weights."""
+        """Run every stage, Augmentations included: the variant that fits weights.
+
+        The Augmentations are reseeded from torch's seed in this process,
+        `torch.initial_seed()`, whenever it changes: in a DataLoader worker
+        that is the worker's own seed, which the loader draws anew each
+        epoch; in the main process it is the last `torch.manual_seed`, such
+        as `seed_everything`'s. So a seeded run augments the same way every
+        time, and no two workers or epochs repeat each other's draws.
+        """
+        self._reseed_augmentations()
         return self._run(path, self.stages)
+
+    def _reseed_augmentations(self) -> None:
+        seed = torch.initial_seed()
+        if self._seeded_from == [seed]:
+            return
+        for position, stage in enumerate(self.stages):
+            if stage.kind == StageKind.AUGMENTATION and stage.reseed is not None:
+                stage.reseed(_stage_seed(seed, position))
+        self._seeded_from[:] = [seed]
 
     def evaluation(self, path: pathlib.Path) -> torch.Tensor:
         """Run every stage but the Augmentations: for validation and prediction."""
@@ -238,6 +268,12 @@ class BuiltPipeline:
         for stage in stages:
             image = stage.run(image)
         return _to_tensor(image)
+
+
+def _stage_seed(seed: int, position: int) -> int:
+    """Return the seed of the stage at `position`, unrelated to any other stage's."""
+    state = np.random.SeedSequence([seed, position]).generate_state(1, np.uint64)
+    return int(state[0])
 
 
 class DataPipeline:
