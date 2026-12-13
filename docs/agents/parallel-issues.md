@@ -1,8 +1,8 @@
 # Working issues in parallel
 
-> **Likely to change.** This records the workflow as of December 2026. Before following it, confirm with the user that it is still how they want to work.
+The main session fans unblocked issues out to background agents, one agent and one PR per issue, and acts as the hub: it relays every question and review to the user, and the user makes every decision. Agents build; only the user merges.
 
-The main session fans unblocked issues out to background agents, one per issue, and acts as the hub: it relays every question to the user, and the user makes every decision. Agents build; only the user merges.
+This adapts `/implement-spec` with two changes: each agent opens its own PR into `organize/initial_mlflow` instead of merging into a shared integration branch, and agents build without invoking `/tdd` (they still write tests with the code).
 
 ## Steps
 
@@ -10,23 +10,26 @@ The main session fans unblocked issues out to background agents, one per issue, 
    _Done when_ the user has agreed the list.
 
 2. **Start one background agent per issue**, each in its own git worktree. Give every agent:
-   - its branch, `agent/<issue>-<slug>`, made from `origin/organize/initial_mlflow` (the base branch for now, not `main`), and `uv sync`;
-   - the absolute path of the main checkout's `data/` folder, read-only: it is gitignored, so worktrees don't have it. Agents never write into the main checkout;
+   - its issue number, read with `gh issue view <n> --json title,body,comments`;
+   - its base: confirm the worktree's HEAD is the tip of `origin/organize/initial_mlflow` (the base branch for now, not `main`) and reset onto it if not, then branch `agent/<issue>-<slug>` and `uv sync`;
+   - the absolute path of the main checkout's `data/` folder, read-only: it is gitignored, so worktrees don't have it. Agents write only inside their own worktree;
    - where the issue text is out of date with the code, glossaries or ADRs, the current names and paths;
-   - the phases below, and that it never merges, closes issues, or pushes to the base branch.
+   - the other issues in flight, so it knows the base will move under it;
+   - steps 3 and 4 below, and that it leaves merging, closing issues and the base branch to the user and main session.
    _Done when_ every agent is running.
 
-3. **Seams first, batched.** Each agent invokes `/tdd`, explores, and stops with its proposed seams (interface, what each catches and misses), open questions with a recommended answer, and conflicts between the issue and the code or ADRs. It writes no code. The main session waits for all agents, then puts every proposal to the user in one message, numbering each decision so the user can answer "yes except D7".
-   _Done when_ the user has answered every decision.
+3. **Build and open the PR.** The agent builds the issue with tests alongside the code, mutation-checks every new guard, and keeps `ruff` and both test suites green. Before opening the PR it merges the latest `origin/organize/initial_mlflow` into its branch, then pushes and opens a PR into `organize/initial_mlflow` with the `pr` skill (body starting "Closes #N (targets organize/initial_mlflow, so close by hand after merge)").
+   _Done when_ the PR is open and CI is green.
 
-4. **Build.** Send each agent its confirmed seams and decisions. It builds test-first, mutation-checks every new guard, keeps `ruff` and both test suites green, opens a PR into `organize/initial_mlflow` with the `pr` skill (body starting "Closes #N (targets organize/initial_mlflow, so close by hand after merge)"), and waits for CI.
+4. **Review, report only.** The agent runs `/matt-code-review` with fixed point `origin/organize/initial_mlflow`, applies none of the findings, and reports back the PR URL, a one-paragraph summary, and the findings as a numbered list, each with severity and a suggested fix.
+   _Done when_ the report reaches the main session.
 
-5. **Review, report only.** The agent runs `/matt-code-review` with fixed point `origin/organize/initial_mlflow` and hands back the findings with suggested fixes, applying none. The main session summarises them per PR with a recommendation, separating real defects from polish, and the user picks. The agent applies the chosen fixes. Run another review round only when the user asks.
+5. **The user picks fixes.** The main session summarises each PR's findings with a recommendation, separating real defects from polish, and numbers every finding so the user can answer "fix 1 and 3". It sends the chosen fixes back to the agent that built the PR. Run another review round only when the user asks.
    _Done when_ the chosen fixes are pushed and CI is green.
 
 6. **Feature review page.** For features that transform or measure data, follow `feature-review.md`: the agent saves the facts and artifacts; the main session builds the HTML page and delivers it.
 
-7. **Merge and close.** The user merges. PRs into `organize/initial_mlflow` don't trigger "Closes #N", so the main session closes the issue by hand with a comment summarising what was delivered, then pulls the base branch. Tell agents whose PRs touch the same files to bring in the new base.
+7. **Merge, close, clean up.** The user merges. PRs into `organize/initial_mlflow` don't trigger "Closes #N", so the main session closes the issue by hand with a comment summarising what was delivered and reports which issues that unblocks. It then pulls the base branch, removes the merged PR's worktree, and tells agents whose PRs touch the same files to merge in the new base.
 
 ## Gotchas
 
