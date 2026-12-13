@@ -22,4 +22,4 @@ After a feature PR's review fixes land and before merge, the user reviews it on 
 
 ### Parallel issues
 
-To work several unblocked issues at once, the main session fans them out to background agents in worktrees, batches their `/tdd` seam questions to the user, and has them build, open PRs and report `/matt-code-review` findings for the user to choose from. This workflow is likely to change soon: confirm with the user that it still holds before following it. See `docs/agents/parallel-issues.md`.
+To work several unblocked issues at once, the main session starts one background agent per issue in its own worktree; each builds with tests, opens its own PR into `organize/initial_mlflow`, and reports `/matt-code-review` findings for the user to choose from. The user merges; the main session closes issues by hand. See `docs/agents/parallel-issues.md`.
