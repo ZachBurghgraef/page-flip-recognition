@@ -185,7 +185,7 @@ def test_finalizing_logs_one_dataset_run(
     assert tags["imbalanced"] == "false"
     assert tags["viable/70/10/20"] == "true"
     assert tags["recommended_split"] == "70:10"  # its Holdout is the Test set
-    assert tags["recommended_k"] == "8"
+    assert "recommended_k" not in tags  # no cross-validation (ADR 0007)
     assert run.data.params["split_strategy"] == "70:10"
     assert run.data.params["holdout"] == "late"
     assert run.data.params["allow_leaking"] == "true"
@@ -610,15 +610,12 @@ def test_a_split_needs_training_and_exactly_one_test_set(
 def test_a_holdout_variant_shares_the_remaining_waves_and_is_advised_70_10(
     source_manifest: pd.DataFrame,
 ) -> None:
-    """The Holdout is the Test set; 7/8 and 1/8 of the rest; k from 7:1 alone."""
+    """The Holdout is the Test set; 7/8 and 1/8 of the rest; no k (ADR 0007)."""
     variant = _draft(source_manifest, holdout=["late"], allow_leaking=True)
 
     manifest = variant.manifest
     assert ((manifest["set"] == "test") == (manifest["wave"] == "late")).all()
-    assert variant.recommendation == {
-        "recommended_split": "70:10",
-        "recommended_k": "8",
-    }
+    assert variant.recommendation == {"recommended_split": "70:10"}
 
 
 def test_a_variant_finalized_under_older_rules_still_loads(

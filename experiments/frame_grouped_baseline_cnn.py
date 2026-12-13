@@ -1,10 +1,10 @@
 """BaselineCNN on Frames, with the Split grouped by Recording (ADR 0002).
 
 The Dataset Variant is `frame-grouped`: Frame unit, 70/10/20 grouped by
-Recording, finalized in page-flip's Project store. 70/10/20 has a Validation
-set, so the Study uses it rather than cross-validation. The Data Pipeline is
-the one page-flip has trained with: grayscale 512x512 Frames, augmented in
-training only.
+Recording, finalized in page-flip's Project store. The Study validates on its
+Validation set: cross-validation isn't offered for a neural network (ML
+Framework ADR 0007). The Data Pipeline is the one page-flip has trained
+with: grayscale 512x512 Frames, augmented in training only.
 """
 
 from ml_framework.experiments import (
