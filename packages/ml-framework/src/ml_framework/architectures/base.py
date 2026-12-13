@@ -32,6 +32,9 @@ TRAINING_KEYS = frozenset({"learning_rate", "weight_decay", "batch_size"})
 # The sets metrics are logged for, as `<set>_<metric>`.
 SET_NAMES = ("train", "val", "test")
 
+# The size of every axis of an Architecture's default example input.
+EXAMPLE_SIZE = 16
+
 
 class Architecture(L.LightningModule, abc.ABC):
     """A network family that accepts one input shape and gives `num_outputs`.
@@ -48,6 +51,9 @@ class Architecture(L.LightningModule, abc.ABC):
     input_rank: ClassVar[int]
     search_space: ClassVar[SearchSpace]
     training_keys: ClassVar[frozenset[str]] = TRAINING_KEYS
+    # One example's shape for `example_input`; None gives EXAMPLE_SIZE along
+    # every axis of `input_rank`. Set it only when that doesn't fit.
+    example_input_shape: ClassVar[tuple[int, ...] | None] = None
 
     def __init__(
         self,
@@ -116,6 +122,19 @@ class Architecture(L.LightningModule, abc.ABC):
                 f"per example, not ({num_outputs},)"
             )
             raise ValueError(msg)
+
+    @classmethod
+    def example_input(cls, batch_size: int = 2, *, seed: int = 0) -> torch.Tensor:
+        """Return a small random float batch this Architecture must accept.
+
+        Each example has `example_input_shape`, or EXAMPLE_SIZE along every
+        axis of `input_rank`. The Architecture contract
+        (`ml_framework.testing.architectures`) builds and runs the network on
+        it, with no Data Pipeline. The same seed gives the same batch.
+        """
+        shape = cls.example_input_shape or (EXAMPLE_SIZE,) * cls.input_rank
+        generator = torch.Generator().manual_seed(seed)
+        return torch.randn(batch_size, *shape, generator=generator)
 
     @classmethod
     def _network_parameters(cls) -> list[inspect.Parameter]:

@@ -123,6 +123,7 @@ def real_manifest(tmp_path_factory: pytest.TempPathFactory) -> pd.DataFrame:
     return with_provider_split(ingest_source_dataset(SOURCE_DATASET, store_root))
 
 
+@pytest.mark.integration
 @pytest.mark.skipif(
     not SOURCE_DATASET.is_dir(), reason=f"no Source Dataset at {SOURCE_DATASET}"
 )
