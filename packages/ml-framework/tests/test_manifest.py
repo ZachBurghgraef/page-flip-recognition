@@ -3,7 +3,13 @@
 import pandas as pd
 import pytest
 
-from ml_framework.manifest import canonical_order, effective_groups, manifest_hash
+from ml_framework.manifest import (
+    canonical_order,
+    effective_groups,
+    groups_with_several,
+    leaking_groups,
+    manifest_hash,
+)
 
 
 def _small_manifest() -> pd.DataFrame:
@@ -99,3 +105,30 @@ def test_an_item_with_no_declared_group_is_its_own_group() -> None:
         "item:cc",
         "item:dd",
     ]
+
+
+def test_leaking_groups_names_each_group_in_more_than_one_set() -> None:
+    """An ungrouped Item is its own Group, so it never leaks."""
+    split = pd.DataFrame(
+        {
+            "file_hash": ["aa", "bb", "cc", "dd", "ee"],
+            "group": ["g1", "g1", "g2", "g2", None],
+            "set": ["training", "test", "training", "training", "test"],
+        }
+    )
+
+    assert leaking_groups(split) == ["g1"]
+    assert leaking_groups(split[split["group"] != "g1"]) == []
+
+
+def test_groups_with_several_checks_any_column() -> None:
+    """The same check finds a Group that carries two labels."""
+    manifest = pd.DataFrame(
+        {
+            "file_hash": ["aa", "bb", "cc", "dd"],
+            "label": ["a", "b", "a", "a"],
+            "group": ["g2", "g2", "g1", "g1"],
+        }
+    )
+
+    assert groups_with_several(manifest, "label") == ["g2"]

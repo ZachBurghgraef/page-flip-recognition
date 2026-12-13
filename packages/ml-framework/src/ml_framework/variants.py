@@ -11,6 +11,7 @@ Only a finalized variant feeds an Experiment: it serves each set of its Split
 as a torch Dataset reading Items from the Project's Item Store.
 """
 
+import enum
 import hashlib
 import json
 import pathlib
@@ -19,12 +20,12 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Self
 
 import mlflow.artifacts
-import mlflow.data
 import numpy as np
 import pandas as pd
 import torch
 from mlflow import MlflowClient
 from mlflow.entities import Dataset, DatasetInput, InputTag
+from mlflow.types import ColSpec, DataType, Schema
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -51,6 +52,12 @@ from ml_framework.validation_plan import recommendation, split_problems
 
 DATASETS_EXPERIMENT = "datasets"
 RUN_TYPE = "dataset"
+# The tag keys of a dataset run that `finalize` writes and `load_variant` reads.
+RUN_TYPE_TAG = "run_type"
+MANIFEST_HASH_TAG = "manifest_hash"
+VARIANT_HASH_TAG = "variant_hash"
+# MLflow's source type for a dataset in a local file.
+LOCAL_SOURCE_TYPE = "local"
 # MLflow's dataset digest holds at most 36 characters (see
 # docs/research/mlflow-dataset-tracking.md, 1.2).
 DIGEST_LENGTH = 36
@@ -62,6 +69,28 @@ _STORED = "stored"
 
 
 FINALIZED_MESSAGE = "A finalized Dataset Variant can't be changed; derive a new one"
+
+
+class Flag(enum.StrEnum):
+    """A Dataset Variant's flag, named as `flags` and its MLflow tag key.
+
+    Each Split Strategy's viability is a flag too, keyed by `viable_flag`.
+    """
+
+    LEAKING = "leaking"
+    IMBALANCED = "imbalanced"
+    NEEDS_FALLBACK_STRATEGY = "needs_fallback_strategy"
+    ALLOW_UNVIABLE_STRATEGY = "allow_unviable_strategy"
+
+
+def viable_flag(strategy_name: str) -> str:
+    """Return the flag, and MLflow tag key, of a Split Strategy's viability."""
+    return f"viable/{strategy_name}"
+
+
+def _flag_value(value: bool) -> str:  # noqa: FBT001
+    """Return a flag as MLflow logs it: `true` or `false`."""
+    return str(value).lower()
 
 
 class FinalizedVariantError(RuntimeError):
@@ -243,18 +272,20 @@ class DatasetVariant:
         and `allow_unviable_strategy`, the Project's override of viability.
         """
         flags = {
-            "leaking": self._profile.leaking,
-            "imbalanced": self._profile.imbalanced,
+            Flag.LEAKING.value: self._profile.leaking,
+            Flag.IMBALANCED.value: self._profile.imbalanced,
         }
         if self._profile.needs_fallback_strategy is not None:
-            flags["needs_fallback_strategy"] = self._profile.needs_fallback_strategy
+            flags[Flag.NEEDS_FALLBACK_STRATEGY.value] = (
+                self._profile.needs_fallback_strategy
+            )
         flags.update(
             {
-                f"viable/{name}": viability.viable
+                viable_flag(name): viability.viable
                 for name, viability in self._profile.split_viability.items()
             }
         )
-        flags["allow_unviable_strategy"] = self._spec.allow_unviable_strategy
+        flags[Flag.ALLOW_UNVIABLE_STRATEGY.value] = self._spec.allow_unviable_strategy
         return flags
 
     @property
@@ -336,11 +367,11 @@ class DatasetVariant:
             experiment_id,
             run_name=self._spec.name,
             tags={
-                "run_type": RUN_TYPE,
-                "manifest_hash": digest,
-                "variant_hash": self.variant_hash,
+                RUN_TYPE_TAG: RUN_TYPE,
+                MANIFEST_HASH_TAG: digest,
+                VARIANT_HASH_TAG: self.variant_hash,
                 "unit": str(self._spec.unit),
-                **{key: str(value).lower() for key, value in self.flags.items()},
+                **{key: _flag_value(value) for key, value in self.flags.items()},
                 **self.recommendation,
             },
         )
@@ -376,16 +407,24 @@ class DatasetVariant:
         return self._dataset_input(self._manifest_path, context)
 
     def _dataset_input(self, manifest_path: pathlib.Path, context: str) -> DatasetInput:
-        dataset = mlflow.data.from_pandas(
-            self._manifest,
-            source=str(manifest_path.resolve()),
+        """Return the dataset input, its source and schema declared, not inferred.
+
+        The source is the stored Manifest, a local file; the schema is
+        `manifest_schema`'s. Declaring both leaves MLflow nothing to guess.
+        """
+        dataset = Dataset(
             name=self._spec.name,
             digest=self.digest,
+            source_type=LOCAL_SOURCE_TYPE,
+            source=json.dumps({"uri": str(manifest_path.resolve())}),
+            schema=json.dumps(
+                {"mlflow_colspec": manifest_schema(self._manifest).to_dict()}
+            ),
+            profile=json.dumps(
+                {"num_rows": len(self._manifest), "num_elements": self._manifest.size}
+            ),
         )
-        return DatasetInput(
-            Dataset(**dataset.to_dict()),
-            tags=[InputTag("mlflow.data.context", context)],
-        )
+        return DatasetInput(dataset, tags=[InputTag("mlflow.data.context", context)])
 
     def torch_dataset(
         self,
@@ -442,6 +481,36 @@ class DatasetVariant:
         return variant
 
 
+def manifest_schema(manifest: pd.DataFrame) -> Schema:
+    """Return the MLflow schema of a Manifest, one column per Record field.
+
+    Integer columns are `long`, floats `double`, booleans `boolean`, and the
+    rest `string`. A column is required unless it holds a missing value, so
+    an integer column, which can't, is declared as it is.
+    """
+    return Schema(
+        [
+            ColSpec(
+                _column_type(manifest[column]),
+                str(column),
+                required=not manifest[column].isna().any(),
+            )
+            for column in manifest.columns
+        ]
+    )
+
+
+def _column_type(column: pd.Series) -> DataType:
+    """Return the MLflow type of one Manifest column."""
+    if pd.api.types.is_bool_dtype(column):
+        return DataType.boolean
+    if pd.api.types.is_integer_dtype(column):
+        return DataType.long
+    if pd.api.types.is_float_dtype(column):
+        return DataType.double
+    return DataType.string
+
+
 def load_variant(store: ProjectStore, run_id: str) -> DatasetVariant:
     """Return the finalized Dataset Variant logged as `run_id` in `store`.
 
@@ -451,13 +520,13 @@ def load_variant(store: ProjectStore, run_id: str) -> DatasetVariant:
     """
     client = MlflowClient(tracking_uri=store.tracking_uri)
     run = client.get_run(run_id)
-    if run.data.tags.get("run_type") != RUN_TYPE:
+    if run.data.tags.get(RUN_TYPE_TAG) != RUN_TYPE:
         msg = f"Run {run_id} is not a finalized Dataset Variant"
         raise VariantStoreError(msg)
     if run.info.status != "FINISHED":
         msg = f"Run {run_id} is {run.info.status}, not FINISHED: never finalized"
         raise VariantStoreError(msg)
-    digest = run.data.tags["manifest_hash"]
+    digest = run.data.tags[MANIFEST_HASH_TAG]
     manifest_path = store.variants / f"{digest}.csv"
     if not manifest_path.is_file():
         msg = f"No Manifest {manifest_path} for run {run_id}"
@@ -512,8 +581,9 @@ def _existing_run(
     runs = client.search_runs(
         [experiment_id],
         filter_string=(
-            f"tags.run_type = '{RUN_TYPE}' and tags.manifest_hash = '{digest}' "
-            f"and tags.variant_hash = '{variant_hash}' "
+            f"tags.{RUN_TYPE_TAG} = '{RUN_TYPE}' "
+            f"and tags.{MANIFEST_HASH_TAG} = '{digest}' "
+            f"and tags.{VARIANT_HASH_TAG} = '{variant_hash}' "
             "and attributes.status = 'FINISHED'"
         ),
         max_results=1,
@@ -532,8 +602,8 @@ def _params(spec: VariantSpec, digest: str) -> dict[str, str]:
         ),
         "seed": str(spec.seed),
         "holdout": "none" if spec.holdout is None else ",".join(spec.holdout),
-        "allow_leaking": str(spec.allow_leaking).lower(),
-        "allow_unviable_strategy": str(spec.allow_unviable_strategy).lower(),
+        "allow_leaking": _flag_value(spec.allow_leaking),
+        Flag.ALLOW_UNVIABLE_STRATEGY.value: _flag_value(spec.allow_unviable_strategy),
         "manifest_hash": digest,
     }
 

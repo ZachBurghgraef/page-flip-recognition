@@ -38,6 +38,27 @@ def effective_groups(manifest: pd.DataFrame) -> pd.Series:
     return groups.where(~blank, own).astype(str)
 
 
+def groups_with_several(manifest: pd.DataFrame, column: str) -> list[str]:
+    """Return, sorted, every Group whose Items hold more than one `column` value.
+
+    Groups are `effective_groups`, so an ungrouped Item is its own Group.
+    """
+    values_per_group = (
+        manifest.assign(group=effective_groups(manifest))
+        .groupby("group")[column]
+        .nunique()
+    )
+    return sorted(str(group) for group in values_per_group.index[values_per_group > 1])
+
+
+def leaking_groups(manifest: pd.DataFrame) -> list[str]:
+    """Return, sorted, every Group with Items in more than one set of the Split.
+
+    The Split is `manifest`'s `set` column; a grouped Split returns none.
+    """
+    return groups_with_several(manifest, "set")
+
+
 def manifest_hash(manifest: pd.DataFrame) -> str:
     """Return the sha256 of the Manifest's canonical form, as a hex string.
 
