@@ -9,6 +9,7 @@ from ml_framework.manifest import (
     groups_with_several,
     leaking_groups,
     manifest_hash,
+    manifest_schema,
 )
 
 
@@ -132,3 +133,27 @@ def test_groups_with_several_checks_any_column() -> None:
     )
 
     assert groups_with_several(manifest, "label") == ["g2"]
+
+
+def test_a_manifest_schema_marks_columns_with_missing_values_optional() -> None:
+    """A blank Group is allowed; a column that is always filled is required."""
+    manifest = pd.DataFrame(
+        {
+            "file_hash": ["aa", "bb"],
+            "group": ["g1", None],
+            "frame_index": [0, 1],
+            "weight": [0.5, 1.0],
+            "flipped": [True, False],
+        }
+    )
+
+    columns = {c["name"]: c for c in manifest_schema(manifest).to_dict()}
+
+    assert {name: c["type"] for name, c in columns.items()} == {
+        "file_hash": "string",
+        "group": "string",
+        "frame_index": "long",
+        "weight": "double",
+        "flipped": "boolean",
+    }
+    assert {name for name, c in columns.items() if not c["required"]} == {"group"}

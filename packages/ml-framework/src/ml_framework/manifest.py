@@ -7,6 +7,7 @@ A Record names its Item's `file_hash` and, where a Manifest has one, its
 import hashlib
 
 import pandas as pd
+from mlflow.types import ColSpec, DataType, Schema
 
 # The Group an ungrouped Item stands in, before its file hash.
 OWN_GROUP_PREFIX = "item:"
@@ -69,3 +70,34 @@ def manifest_hash(manifest: pd.DataFrame) -> str:
     """
     canonical = canonical_order(manifest).to_csv(index=False, lineterminator="\n")
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def manifest_schema(manifest: pd.DataFrame) -> Schema:
+    """Return the MLflow schema of a Manifest, one column per Record field.
+
+    Integer columns are `long`, floats `double`, booleans `boolean`, and the
+    rest `string`. A column is required unless it holds a missing value. So
+    an integer column, which can't hold one, is declared `long` and required,
+    rather than cast to float in case of values that never come.
+    """
+    return Schema(
+        [
+            ColSpec(
+                _column_type(manifest[column]),
+                str(column),
+                required=not manifest[column].isna().any(),
+            )
+            for column in manifest.columns
+        ]
+    )
+
+
+def _column_type(column: pd.Series) -> DataType:
+    """Return the MLflow type of one Manifest column."""
+    if pd.api.types.is_bool_dtype(column):
+        return DataType.boolean
+    if pd.api.types.is_integer_dtype(column):
+        return DataType.long
+    if pd.api.types.is_float_dtype(column):
+        return DataType.double
+    return DataType.string

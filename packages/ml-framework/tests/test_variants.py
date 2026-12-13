@@ -32,7 +32,6 @@ from ml_framework.variants import (
     VariantSpec,
     VariantStoreError,
     load_variant,
-    manifest_schema,
     viable_flag,
 )
 
@@ -232,30 +231,6 @@ def test_the_dataset_input_declares_its_source_and_schema(
     assert {c["name"]: c["type"] for c in columns}["frame_index"] == "long"
 
 
-def test_a_manifest_schema_marks_columns_with_missing_values_optional() -> None:
-    """A blank Group is allowed; a column that is always filled is required."""
-    manifest = pd.DataFrame(
-        {
-            "file_hash": ["aa", "bb"],
-            "group": ["g1", None],
-            "frame_index": [0, 1],
-            "weight": [0.5, 1.0],
-            "flipped": [True, False],
-        }
-    )
-
-    columns = {c["name"]: c for c in manifest_schema(manifest).to_dict()}
-
-    assert {name: c["type"] for name, c in columns.items()} == {
-        "file_hash": "string",
-        "group": "string",
-        "frame_index": "long",
-        "weight": "double",
-        "flipped": "boolean",
-    }
-    assert {name for name, c in columns.items() if not c["required"]} == {"group"}
-
-
 def test_a_loaded_variant_has_the_flags_its_run_was_tagged_with(
     source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
 ) -> None:
@@ -266,7 +241,7 @@ def test_a_loaded_variant_has_the_flags_its_run_was_tagged_with(
     loaded = load_variant(store, run_id)
 
     tags = MlflowClient(tracking_uri=store.tracking_uri).get_run(run_id).data.tags
-    assert viable_flag("70/10/20") in loaded.flags
+    assert viable_flag(SEVENTY_TEN_TWENTY) in loaded.flags
     assert {key: tags[key] for key in loaded.flags} == {
         key: str(value).lower() for key, value in loaded.flags.items()
     }

@@ -24,8 +24,9 @@ import numpy as np
 import pandas as pd
 import torch
 from mlflow import MlflowClient
+from mlflow.data.dataset_source import DatasetSource
+from mlflow.data.dataset_source_registry import get_registered_sources
 from mlflow.entities import Dataset, DatasetInput, InputTag
-from mlflow.types import ColSpec, DataType, Schema
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -36,7 +37,7 @@ from pydantic import (
 
 from ml_framework.datasets import LazyImageDataset
 from ml_framework.item_store import find_item, write_durably
-from ml_framework.manifest import effective_groups, manifest_hash
+from ml_framework.manifest import effective_groups, manifest_hash, manifest_schema
 from ml_framework.profile import (
     DatasetProfile,
     ProfilePolicy,
@@ -52,12 +53,18 @@ from ml_framework.validation_plan import recommendation, split_problems
 
 DATASETS_EXPERIMENT = "datasets"
 RUN_TYPE = "dataset"
-# The tag keys of a dataset run that `finalize` writes and `load_variant` reads.
+# The tag and param keys of a dataset run, shared by `finalize`, which writes
+# them, and `load_variant` and `_existing_run`, which read them. Flags are
+# keyed by `Flag` and `viable_flag`.
 RUN_TYPE_TAG = "run_type"
-MANIFEST_HASH_TAG = "manifest_hash"
 VARIANT_HASH_TAG = "variant_hash"
-# MLflow's source type for a dataset in a local file.
+MANIFEST_HASH_KEY = "manifest_hash"  # a tag and a param
+UNIT_KEY = "unit"  # a tag and a param
+ALLOW_LEAKING_PARAM = "allow_leaking"
+ALLOW_UNVIABLE_STRATEGY_PARAM = "allow_unviable_strategy"
+# MLflow's source type, and source class, for a dataset in a local file.
 LOCAL_SOURCE_TYPE = "local"
+_LOCAL_SOURCE_CLASS = "LocalArtifactDatasetSource"
 # MLflow's dataset digest holds at most 36 characters (see
 # docs/research/mlflow-dataset-tracking.md, 1.2).
 DIGEST_LENGTH = 36
@@ -83,14 +90,29 @@ class Flag(enum.StrEnum):
     ALLOW_UNVIABLE_STRATEGY = "allow_unviable_strategy"
 
 
-def viable_flag(strategy_name: str) -> str:
+def viable_flag(strategy: SplitStrategy) -> str:
     """Return the flag, and MLflow tag key, of a Split Strategy's viability."""
-    return f"viable/{strategy_name}"
+    return f"viable/{strategy.name}"
 
 
-def _flag_value(value: bool) -> str:  # noqa: FBT001
-    """Return a flag as MLflow logs it: `true` or `false`."""
+def _mlflow_bool(value: bool) -> str:  # noqa: FBT001
+    """Return a boolean as MLflow tags and params hold it: `true` or `false`."""
     return str(value).lower()
+
+
+def _local_source(path: pathlib.Path) -> DatasetSource:
+    """Return MLflow's own source for the local file `path`, named, not resolved.
+
+    MLflow registers this class once per local URI scheme, so resolving a
+    path finds it twice and warns; picking it by name doesn't. The last
+    registered wins, as when MLflow resolves.
+    """
+    (*_, source_class) = (
+        source
+        for source in get_registered_sources()
+        if source.__name__ == _LOCAL_SOURCE_CLASS
+    )
+    return source_class(str(path.resolve()))
 
 
 class FinalizedVariantError(RuntimeError):
@@ -271,21 +293,21 @@ class DatasetVariant:
         policy names a fallback; `viable/<Split Strategy>` for each judged one;
         and `allow_unviable_strategy`, the Project's override of viability.
         """
-        flags = {
-            Flag.LEAKING.value: self._profile.leaking,
-            Flag.IMBALANCED.value: self._profile.imbalanced,
+        flags: dict[str, bool] = {
+            Flag.LEAKING: self._profile.leaking,
+            Flag.IMBALANCED: self._profile.imbalanced,
         }
         if self._profile.needs_fallback_strategy is not None:
-            flags[Flag.NEEDS_FALLBACK_STRATEGY.value] = (
-                self._profile.needs_fallback_strategy
-            )
+            flags[Flag.NEEDS_FALLBACK_STRATEGY] = self._profile.needs_fallback_strategy
         flags.update(
             {
-                viable_flag(name): viability.viable
-                for name, viability in self._profile.split_viability.items()
+                viable_flag(strategy): self._profile.split_viability[
+                    strategy.name
+                ].viable
+                for strategy in self._profile.policy.split_strategies
             }
         )
-        flags[Flag.ALLOW_UNVIABLE_STRATEGY.value] = self._spec.allow_unviable_strategy
+        flags[Flag.ALLOW_UNVIABLE_STRATEGY] = self._spec.allow_unviable_strategy
         return flags
 
     @property
@@ -368,10 +390,10 @@ class DatasetVariant:
             run_name=self._spec.name,
             tags={
                 RUN_TYPE_TAG: RUN_TYPE,
-                MANIFEST_HASH_TAG: digest,
+                MANIFEST_HASH_KEY: digest,
                 VARIANT_HASH_TAG: self.variant_hash,
-                "unit": str(self._spec.unit),
-                **{key: _flag_value(value) for key, value in self.flags.items()},
+                UNIT_KEY: str(self._spec.unit),
+                **{key: _mlflow_bool(value) for key, value in self.flags.items()},
                 **self.recommendation,
             },
         )
@@ -416,7 +438,7 @@ class DatasetVariant:
             name=self._spec.name,
             digest=self.digest,
             source_type=LOCAL_SOURCE_TYPE,
-            source=json.dumps({"uri": str(manifest_path.resolve())}),
+            source=_local_source(manifest_path).to_json(),
             schema=json.dumps(
                 {"mlflow_colspec": manifest_schema(self._manifest).to_dict()}
             ),
@@ -481,36 +503,6 @@ class DatasetVariant:
         return variant
 
 
-def manifest_schema(manifest: pd.DataFrame) -> Schema:
-    """Return the MLflow schema of a Manifest, one column per Record field.
-
-    Integer columns are `long`, floats `double`, booleans `boolean`, and the
-    rest `string`. A column is required unless it holds a missing value, so
-    an integer column, which can't, is declared as it is.
-    """
-    return Schema(
-        [
-            ColSpec(
-                _column_type(manifest[column]),
-                str(column),
-                required=not manifest[column].isna().any(),
-            )
-            for column in manifest.columns
-        ]
-    )
-
-
-def _column_type(column: pd.Series) -> DataType:
-    """Return the MLflow type of one Manifest column."""
-    if pd.api.types.is_bool_dtype(column):
-        return DataType.boolean
-    if pd.api.types.is_integer_dtype(column):
-        return DataType.long
-    if pd.api.types.is_float_dtype(column):
-        return DataType.double
-    return DataType.string
-
-
 def load_variant(store: ProjectStore, run_id: str) -> DatasetVariant:
     """Return the finalized Dataset Variant logged as `run_id` in `store`.
 
@@ -526,7 +518,7 @@ def load_variant(store: ProjectStore, run_id: str) -> DatasetVariant:
     if run.info.status != "FINISHED":
         msg = f"Run {run_id} is {run.info.status}, not FINISHED: never finalized"
         raise VariantStoreError(msg)
-    digest = run.data.tags[MANIFEST_HASH_TAG]
+    digest = run.data.tags[MANIFEST_HASH_KEY]
     manifest_path = store.variants / f"{digest}.csv"
     if not manifest_path.is_file():
         msg = f"No Manifest {manifest_path} for run {run_id}"
@@ -582,7 +574,7 @@ def _existing_run(
         [experiment_id],
         filter_string=(
             f"tags.{RUN_TYPE_TAG} = '{RUN_TYPE}' "
-            f"and tags.{MANIFEST_HASH_TAG} = '{digest}' "
+            f"and tags.{MANIFEST_HASH_KEY} = '{digest}' "
             f"and tags.{VARIANT_HASH_TAG} = '{variant_hash}' "
             "and attributes.status = 'FINISHED'"
         ),
@@ -595,16 +587,16 @@ def _params(spec: VariantSpec, digest: str) -> dict[str, str]:
     """Return the run's params: the Split Strategy and how the Split was drawn."""
     return {
         "name": spec.name,
-        "unit": str(spec.unit),
+        UNIT_KEY: str(spec.unit),
         "split_strategy": spec.strategy.name,
         "split_shares": json.dumps(
             {str(s): str(share) for s, share in spec.strategy.shares.items()}
         ),
         "seed": str(spec.seed),
         "holdout": "none" if spec.holdout is None else ",".join(spec.holdout),
-        "allow_leaking": _flag_value(spec.allow_leaking),
-        Flag.ALLOW_UNVIABLE_STRATEGY.value: _flag_value(spec.allow_unviable_strategy),
-        "manifest_hash": digest,
+        ALLOW_LEAKING_PARAM: _mlflow_bool(spec.allow_leaking),
+        ALLOW_UNVIABLE_STRATEGY_PARAM: _mlflow_bool(spec.allow_unviable_strategy),
+        MANIFEST_HASH_KEY: digest,
     }
 
 
