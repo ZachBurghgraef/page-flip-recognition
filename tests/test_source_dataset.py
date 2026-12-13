@@ -13,6 +13,7 @@ import importlib
 import pathlib
 
 import pytest
+from conftest import FIXTURE
 from ml_framework.manifest import manifest_hash
 from ml_framework.testing import (
     quarantined_contents,
@@ -30,7 +31,6 @@ from page_flip_recognition.source_dataset import (
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "source_dataset"
 # Six fixture Frames, two of them with the same content.
 DISTINCT_FRAME_FILES = 5
 

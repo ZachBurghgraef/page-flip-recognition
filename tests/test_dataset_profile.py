@@ -14,6 +14,7 @@ import pathlib
 
 import pandas as pd
 import pytest
+from conftest import FIXTURE
 from ml_framework.embeddings import embed_images
 from ml_framework.profile import DatasetProfile, Unit, profile_dataset
 
@@ -26,7 +27,6 @@ from page_flip_recognition.dataset_profile import (
 from page_flip_recognition.profile_source_dataset import main
 from page_flip_recognition.source_dataset import ingest_source_dataset
 
-FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "source_dataset"
 # The real Source Dataset: PAGE_FLIP_SOURCE_DATASET if set (say, from a git
 # worktree, which has no data), else the repo's own data/raw/images.
 SOURCE_DATASET = pathlib.Path(

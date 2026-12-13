@@ -15,6 +15,7 @@ and `check` covers it when an Experiment is submitted.
 import pathlib
 
 import pytest
+from conftest import EXPERIMENTS, FIXTURE
 from ml_framework.architectures import ARCHITECTURES
 from ml_framework.experiments import smoke_check
 from ml_framework.testing.architectures import assert_architecture_contract
@@ -23,8 +24,6 @@ from page_flip_recognition import paths
 from page_flip_recognition.experiment import ArchitectureName, check, load
 from page_flip_recognition.training_components import NUM_OUTPUTS
 
-EXPERIMENTS = sorted((paths.REPO_ROOT / "experiments").glob("*.py"))
-FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "source_dataset"
 # One Flip and one Not-flip fixture Frame: a batch of two.
 FRAMES = (
     FIXTURE / "training" / "flip" / "0001_000000001.jpg",

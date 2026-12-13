@@ -13,6 +13,7 @@ import shutil
 
 import optuna
 import pytest
+from conftest import EXPERIMENTS
 from ml_framework.architectures import ARCHITECTURES
 from ml_framework.experiments import CheckResult, ExperimentDeclaration
 from ml_framework.profile import Unit
@@ -35,7 +36,6 @@ from page_flip_recognition.experiment import (
 )
 from page_flip_recognition.training_components import TRAINING_COMPONENTS
 
-EXPERIMENTS = sorted((paths.REPO_ROOT / "experiments").glob("*.py"))
 EXAMPLE = paths.REPO_ROOT / "experiments" / "frame_grouped_baseline_cnn.py"
 FRAME_GROUPED = next(spec for spec in VARIANTS if spec.name == "frame-grouped")
 
