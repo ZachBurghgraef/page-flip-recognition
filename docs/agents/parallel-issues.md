@@ -2,8 +2,6 @@
 
 The main session fans unblocked issues out to background agents, one agent and one PR per issue, and acts as the hub: it relays every question and review to the user, and the user makes every decision. Agents build; only the user merges.
 
-This adapts `/implement-spec` with two changes: each agent opens its own PR into `organize/initial_mlflow` instead of merging into a shared integration branch, and agents build without invoking `/tdd` (they still write tests with the code).
-
 ## Steps
 
 1. **Pick the issues.** Open issues labelled `ready-for-agent` with no open blockers (see `issue-tracker.md` for counting blockers). Leave out `needs-triage` and `needs-info` issues unless the user names them. Note which issues touch the same files: they will need a merge order.
@@ -22,7 +20,7 @@ This adapts `/implement-spec` with two changes: each agent opens its own PR into
    _Done when_ the PR is open and CI is green.
 
 4. **Review, report only.** The agent runs `/matt-code-review` with fixed point `origin/organize/initial_mlflow`, applies none of the findings, and reports back the PR URL, a one-paragraph summary, and the findings as a numbered list, each with severity and a suggested fix.
-   _Done when_ the report reaches the main session.
+   _Done when_ the agent's final message holds the PR URL, the summary and the numbered findings.
 
 5. **The user picks fixes.** The main session summarises each PR's findings with a recommendation, separating real defects from polish, and numbers every finding so the user can answer "fix 1 and 3". It sends the chosen fixes back to the agent that built the PR. Run another review round only when the user asks.
    _Done when_ the chosen fixes are pushed and CI is green.
@@ -30,6 +28,7 @@ This adapts `/implement-spec` with two changes: each agent opens its own PR into
 6. **Feature review page.** For features that transform or measure data, follow `feature-review.md`: the agent saves the facts and artifacts; the main session builds the HTML page and delivers it.
 
 7. **Merge, close, clean up.** The user merges. PRs into `organize/initial_mlflow` don't trigger "Closes #N", so the main session closes the issue by hand with a comment summarising what was delivered and reports which issues that unblocks. It then pulls the base branch, removes the merged PR's worktree, and tells agents whose PRs touch the same files to merge in the new base.
+   _Done when_ the issue is closed, the base is pulled, and `git worktree list` no longer shows the PR's worktree.
 
 ## Gotchas
 
