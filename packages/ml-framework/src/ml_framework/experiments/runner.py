@@ -30,6 +30,7 @@ software on the same device (its `torch_version`, `cuda_version`,
 import contextlib
 import copy
 import dataclasses
+import importlib.metadata
 import json
 import pathlib
 import shutil
@@ -77,6 +78,10 @@ COMPONENTS_ARTIFACT = "training_components.json"
 CANDIDATE_MODEL = "candidate"
 # The ONNX graph's input and output names, and its one dynamic axis.
 ONNX_INPUT, ONNX_OUTPUT, BATCH_AXIS = "features", "outputs", "batch"
+# What loading the Candidate through `mlflow.pyfunc` needs beyond MLflow,
+# which pins itself: its environment lists these alone, at this environment's
+# versions, rather than the training environment MLflow would infer.
+CANDIDATE_REQUIREMENTS = ("onnxruntime", "numpy")
 CANDIDATE_TAG = "candidate"
 BEST_CHECKPOINT = "best"
 LAG_CHECKPOINT = "lag"
@@ -670,8 +675,10 @@ def _register(
     The Architecture is rebuilt from `checkpoint` without the Training
     Components and exported to ONNX with a dynamic batch axis, so any ONNX
     runtime loads it for any batch size: no pickle, no ML Framework. Its
-    signature and input example come from one real Test set example. The
-    registered model is named after the Experiment; each Study adds a
+    signature comes from one real Test set example; no input example is
+    stored, as one Frame would outweigh the model. Its environment lists only
+    `CANDIDATE_REQUIREMENTS`, pinned, and MLflow, so it installs anywhere.
+    The registered model is named after the Experiment; each Study adds a
     version. It is saved and logged through the client, so MLflow's global
     tracking and registry URIs are untouched. The Lightning checkpoint stays
     on disk only.
@@ -701,7 +708,7 @@ def _register(
             exported.model_proto,
             saved,
             signature=infer_signature(example.numpy(), outputs),
-            input_example=example.numpy(),
+            pip_requirements=_candidate_requirements(),
             save_as_external_data=False,
         )
         client.log_artifacts(run_id, str(saved), CANDIDATE_MODEL)
@@ -715,6 +722,13 @@ def _register(
     return client.create_model_version(
         name, source=f"{artifact_uri}/{CANDIDATE_MODEL}", run_id=run_id, tags=tags
     )
+
+
+def _candidate_requirements() -> list[str]:
+    """`CANDIDATE_REQUIREMENTS`, each pinned to the version installed here."""
+    return [
+        f"{name}=={importlib.metadata.version(name)}" for name in CANDIDATE_REQUIREMENTS
+    ]
 
 
 def _device(accelerator: str) -> torch.device:

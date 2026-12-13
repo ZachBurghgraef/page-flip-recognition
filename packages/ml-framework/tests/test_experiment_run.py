@@ -1,6 +1,7 @@
 """`run()`: a Study of Trials on a fixture variant, in a temporary Project store."""
 
 import dataclasses
+import importlib.metadata
 import json
 import pathlib
 import subprocess
@@ -498,18 +499,25 @@ def test_a_variant_with_an_empty_set_is_refused_before_any_run(
     assert client.get_experiment_by_name("noise-baseline") is None
 
 
-def test_the_registered_candidate_is_onnx_with_no_pickle_in_it(
+def _registered_candidate(
     study: tuple[Any, StudyResult], tmp_path: pathlib.Path
-) -> None:
-    """An ONNX flavor only: no file that torch.save or pickle wrote."""
+) -> pathlib.Path:
+    """Download the registered Candidate's folder and return it."""
     store = study[0][0]
     client = MlflowClient(tracking_uri=store.tracking_uri)
     [version] = client.search_model_versions("name = 'noise-baseline'")
-    folder = pathlib.Path(
+    return pathlib.Path(
         mlflow.artifacts.download_artifacts(
             artifact_uri=version.source, dst_path=str(tmp_path)
         )
     )
+
+
+def test_the_registered_candidate_is_onnx_with_no_pickle_in_it(
+    study: tuple[Any, StudyResult], tmp_path: pathlib.Path
+) -> None:
+    """An ONNX flavor only: no file that torch.save or pickle wrote."""
+    folder = _registered_candidate(study, tmp_path)
     files = sorted(p.name for p in folder.rglob("*") if p.is_file())
 
     assert "model.onnx" in files
@@ -518,6 +526,81 @@ def test_the_registered_candidate_is_onnx_with_no_pickle_in_it(
     assert set(mlmodel["flavors"]) == {"onnx", "python_function"}
     [features] = json.loads(mlmodel["signature"]["inputs"])
     assert features["tensor-spec"]["shape"] == [-1, 1, 16, 16]  # any batch size
+
+
+def test_the_registered_candidates_environment_lists_only_what_loading_needs(
+    study: tuple[Any, StudyResult], tmp_path: pathlib.Path
+) -> None:
+    """MLflow, onnxruntime and numpy, pinned: nothing editable or local."""
+    folder = _registered_candidate(study, tmp_path)
+    expected = [
+        f"mlflow=={importlib.metadata.version('mlflow')}",
+        f"onnxruntime=={importlib.metadata.version('onnxruntime')}",
+        f"numpy=={importlib.metadata.version('numpy')}",
+    ]
+
+    requirements = (folder / "requirements.txt").read_text().split()
+    assert requirements == expected
+    conda = yaml.safe_load((folder / "conda.yaml").read_text())
+    [pip] = [d for d in conda["dependencies"] if isinstance(d, dict)]
+    assert pip["pip"] == expected
+    python_env = yaml.safe_load((folder / "python_env.yaml").read_text())
+    assert python_env["dependencies"] == ["-r requirements.txt"]
+
+
+def test_the_registered_candidate_holds_no_input_example(
+    study: tuple[Any, StudyResult], tmp_path: pathlib.Path
+) -> None:
+    """Its signature describes the input; beyond model.onnx it is under 1 MiB."""
+    folder = _registered_candidate(study, tmp_path)
+    files = {p.name: p.stat().st_size for p in folder.rglob("*") if p.is_file()}
+
+    assert not [name for name in files if "example" in name]
+    assert sum(files.values()) - files["model.onnx"] < 2**20
+    mlmodel = yaml.safe_load((folder / "MLmodel").read_text())
+    assert "saved_input_example_info" not in mlmodel
+    [features] = json.loads(mlmodel["signature"]["inputs"])
+    [outputs] = json.loads(mlmodel["signature"]["outputs"])
+    assert features["tensor-spec"] == {"dtype": "float32", "shape": [-1, 1, 16, 16]}
+    assert outputs["tensor-spec"] == {"dtype": "float32", "shape": [-1, 1]}
+
+
+# Loads the registered Candidate through mlflow.pyfunc with the ML Framework,
+# torch, Lightning and onnx unimportable: its listed requirements suffice.
+_PYFUNC_ONLY = """
+import pathlib, sys
+for blocked in ("ml_framework", "torch", "lightning", "onnx", "optuna"):
+    sys.modules[blocked] = None
+import numpy as np
+import mlflow.pyfunc
+model, folder = sys.argv[1], pathlib.Path(sys.argv[2])
+batch = np.load(folder / "batch.npy", allow_pickle=False)
+outputs = mlflow.pyfunc.load_model(model).predict(batch)["outputs"]
+np.save(folder / "outputs.npy", outputs, allow_pickle=False)
+"""
+
+
+def test_the_registered_candidate_loads_through_pyfunc_without_the_training_stack(
+    study: tuple[Any, StudyResult], tmp_path: pathlib.Path
+) -> None:
+    """mlflow.pyfunc loads it from its folder in a process with no torch."""
+    stores, result = study
+    folder = _registered_candidate(study, tmp_path / "model")
+    batch = _test_batch(stores, 2)
+    candidate = BaselineCNN.load_from_checkpoint(
+        result.candidate_checkpoint, map_location="cpu"
+    ).eval()
+    with torch.no_grad():
+        expected = candidate(batch).numpy()
+    np.save(tmp_path / "batch.npy", batch.numpy())
+
+    subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-I", "-c", _PYFUNC_ONLY, str(folder), str(tmp_path)],
+        check=True,
+    )
+
+    outputs = np.load(tmp_path / "outputs.npy")
+    np.testing.assert_allclose(outputs, expected, rtol=1e-4, atol=1e-5)
 
 
 def _test_batch(
