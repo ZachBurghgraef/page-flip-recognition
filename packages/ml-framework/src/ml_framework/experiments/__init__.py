@@ -38,6 +38,7 @@ from ml_framework.experiments.pipeline import (
 from ml_framework.experiments.runner import (
     Bootstrap,
     NoCandidateError,
+    Registration,
     RunOptions,
     StudyResult,
     run,
@@ -61,6 +62,7 @@ __all__ = [
     "ImageSourceStage",
     "NoCandidateError",
     "NormalizeStage",
+    "Registration",
     "ResizeStage",
     "RunOptions",
     "StudyResult",
