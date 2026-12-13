@@ -1,6 +1,7 @@
 """`run()`: a Study of Trials on a fixture variant, in a temporary Project store."""
 
 import dataclasses
+import importlib
 import json
 import pathlib
 import subprocess
@@ -39,6 +40,7 @@ from ml_framework.experiments import (
     StudyResult,
     StudySettings,
     TrainingSettings,
+    median_best_epochs,
     run,
     source_tags,
 )
@@ -57,6 +59,8 @@ from ml_framework.training.components import (
 from ml_framework.variants import DatasetVariant, FinalizedVariantError, VariantSpec
 
 load_architectures()  # registers baseline_cnn
+# The module, which the package's `check` function shadows.
+check_module = importlib.import_module("ml_framework.experiments.check")
 CLASSES = ("a", "b")
 COMPONENTS = TrainingComponents(
     loss=bce_with_logits(), optimizer=adamw(), metrics=binary_classification_metrics()
@@ -427,6 +431,18 @@ def cross_validated(
     getitem = LazyImageDataset.__getitem__
     retrain = run_module._retrain  # noqa: SLF001
     score = run_module._score_on_test_set  # noqa: SLF001
+    checked = run_module.check
+    smoke = check_module.smoke_check
+
+    def logged_smoke(declaration: Any, paths: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        reads.extend(paths)  # `check` reads Items by path, not through a Dataset
+        return smoke(declaration, paths, **kwargs)
+
+    def logged_check(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        reads.append("check")
+        result = checked(*args, **kwargs)
+        reads.append("checked")
+        return result
 
     def logged_getitem(self: LazyImageDataset, index: int) -> Any:  # noqa: ANN401
         reads.append(self.image_paths[index])
@@ -446,8 +462,10 @@ def cross_validated(
         patch.setattr(LazyImageDataset, "__getitem__", logged_getitem)
         patch.setattr(run_module, "_retrain", logged_retrain)
         patch.setattr(run_module, "_score_on_test_set", logged_score)
+        patch.setattr(run_module, "check", logged_check)
+        patch.setattr(check_module, "smoke_check", logged_smoke)
         declaration = _declare(
-            stores[2].run_id or "", cross_validation=CrossValidation(k=2)
+            stores[2].run_id or "", cross_validation=CrossValidation(k=2), check=True
         )
         result = _run(stores, declaration)
     return stores, result, reads
@@ -470,7 +488,8 @@ def test_cross_validation_logs_each_folds_metrics_on_its_trial_run(
     assert len(trials) == 2  # noqa: PLR2004
     for trial in trials:
         metrics = trial.data.metrics
-        assert {"fold_0-val_f1", "fold_1-val_f1"} <= set(metrics)
+        assert {"fold_0_val_f1", "fold_1_val_f1"} <= set(metrics)
+        assert not [name for name in metrics if "-" in name]
         assert {"fold_0_best_epoch", "fold_1_best_epoch"} <= set(metrics)
         folds = [metrics["fold_0_best_val_f1"], metrics["fold_1_best_val_f1"]]
         assert metrics["best_val_f1"] == pytest.approx(np.mean(folds))
@@ -509,6 +528,7 @@ def test_the_candidate_is_retrained_on_every_non_test_record_and_registered(
         if t.data.tags["trial_number"] == str(result.candidate_trial)
     ]
     assert best.data.tags["retrained_as"] == result.candidate_run_id
+    assert candidate.data.params["retrain_epochs_rule"] == "median_best_epochs"
     retraining = reads[reads.index("retrain") + 1 : reads.index("retrained")]
     assert set(retraining) == _set_paths(stores, SetName.TRAINING, SetName.VALIDATION)
     assert len(retraining) == len(set(retraining))  # one epoch
@@ -526,6 +546,68 @@ def test_the_test_set_is_read_only_to_score_the_candidate(
     assert not test & set(before)
     assert test <= set(after)
     assert "test_f1" in result.test_metrics
+
+
+def test_check_reads_no_test_set_item_under_cross_validation(
+    cross_validated: tuple[Any, StudyResult, ReadLog],
+) -> None:
+    """`check` runs first and passes Training set Items forward, never Test set ones."""
+    stores, _result, reads = cross_validated
+    checking = reads[reads.index("check") + 1 : reads.index("checked")]
+
+    assert reads.index("check") == 0
+    assert checking
+    assert set(checking) <= _set_paths(stores, SetName.TRAINING)
+    assert not set(checking) & _set_paths(stores, SetName.TEST)
+
+
+def test_the_best_trials_fold_checkpoints_go_once_the_candidate_is_retrained(
+    cross_validated: tuple[Any, StudyResult, ReadLog],
+) -> None:
+    """The retrained Candidate's checkpoint is kept; the best Trial's folds are not."""
+    (store, _, _), result, _reads = cross_validated
+    [best] = [
+        t
+        for t in _by_type(store)["trial"]
+        if t.data.tags["trial_number"] == str(result.candidate_trial)
+    ]
+
+    assert not pathlib.Path(best.data.tags["checkpoint_dir"]).exists()
+    assert best.data.tags["checkpoints"] == "deleted"
+    assert result.candidate_checkpoint.is_file()
+
+
+def test_the_project_chooses_the_fold_seed_and_how_long_the_candidate_retrains(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The declared fold seed, and a RunOptions rule for retrain epochs (ADR 0005)."""
+    stores = _finalize(tmp_path)
+    drawn = DatasetVariant.folds
+    seeds: list[int | None] = []
+
+    def recorded(self: DatasetVariant, k: int, *, seed: int | None = None) -> Any:  # noqa: ANN401
+        seeds.append(seed)
+        return drawn(self, k, seed=seed)
+
+    def two_epochs(fold_best_epochs: Any) -> int:  # noqa: ANN401
+        del fold_best_epochs
+        return 2
+
+    monkeypatch.setattr(DatasetVariant, "folds", recorded)
+    declaration = _declare(
+        stores[2].run_id or "",
+        cross_validation=CrossValidation(k=2, seed=7),
+        study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
+        check=False,
+    )
+
+    _run(stores, declaration, _options(retrain_epochs=two_epochs))
+
+    assert seeds == [7]  # drawn once per run, with the declared seed
+    [candidate] = _by_type(stores[0])["candidate"]
+    assert candidate.data.params["epochs"] == "2"
+    assert candidate.data.params["retrain_epochs_rule"] == "two_epochs"
+    assert candidate.data.metrics["epoch"] == 1  # Lightning counts from 0
 
 
 @pytest.mark.parametrize("k", [3, 5])
@@ -601,7 +683,7 @@ def test_a_cross_validated_trial_can_be_pruned_between_folds(
     assert trial.data.tags["trial_state"] == "PRUNED"
     assert "fold_0_best_val_f1" in trial.data.metrics
     assert "fold_1_best_val_f1" not in trial.data.metrics
-    assert "fold_1-val_f1" not in trial.data.metrics
+    assert "fold_1_val_f1" not in trial.data.metrics
 
 
 def test_more_folds_than_non_test_groups_are_refused_before_any_run(
@@ -628,7 +710,7 @@ def test_the_candidate_retrains_for_the_median_best_epoch_count_rounded_up(
     fold_best_epochs: list[int], epochs: int
 ) -> None:
     """Best epochs count from 0, so a fold best at epoch 0 trained 1 epoch."""
-    assert run_module.retrain_epochs(fold_best_epochs) == epochs
+    assert median_best_epochs(fold_best_epochs) == epochs
 
 
 def test_a_draft_variant_is_not_logged_as_an_input() -> None:

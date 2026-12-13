@@ -83,8 +83,12 @@ The assignment of every **Item** in a **Dataset Variant** to the **Training set*
 _Avoid_: train/test folders
 
 **Training set** / **Validation set** / **Test set**:
-The **Test set** is carved off first and is unseen until a model is finished. The **Validation set** is taken out of what remains and drives early stopping, checkpoint choice and the **Study**. The **Training set** is the rest, and fits weights.
+The **Test set** is carved off first and is unseen until a model is finished. The **Validation set** is taken out of what remains and drives early stopping, checkpoint choice and the **Study**. The **Training set** is the rest, and fits weights. Under cross-validation, the **Training set** and **Validation set** are pooled and divided into **Folds** instead; each **Fold** plays the **Validation set** in turn, and the **Validation set** as drawn plays no part of its own.
 _Avoid_: using "val" and "test" interchangeably, evaluation set
+
+**Fold**:
+One of the k parts that cross-validation divides the pooled **Training set** and **Validation set** into, drawn seeded, stratified by label and grouped by **Group**, so no **Group** is in two **Folds** and the **Test set** is in none. Each **Trial** trains once per **Fold** from fresh weights: that **Fold** validates (early stopping and checkpoint choice), the others train. The **Trial**'s score is the mean of its **Folds**' best scores.
+_Avoid_: split (a **Split** is the three sets), partition, chunk
 
 **Holdout**:
 The **Waves** a **Project** names to form a **Split**'s **Test set**, instead of a Test share drawn at random by **Group**. A **Split** takes its **Test set** from exactly one of the two. With a **Holdout**, the **Split Strategy** gives only the **Training set** and **Validation set** shares of the remaining **Waves**, such as 70:10.
@@ -148,8 +152,12 @@ One training run of an **Experiment** with a single point from the **Search Spac
 _Avoid_: run (MLflow's word for the record of a Trial)
 
 **Candidate**:
-The model an **Experiment** produces: its **Study**'s best **Trial**. Every **Experiment** yields a **Candidate** by default; a person can mark one as a non-candidate to drop it from comparison.
+The model an **Experiment** produces: its **Study**'s best **Trial**, or under cross-validation, the **Retrained Candidate**. Every **Experiment** yields a **Candidate** by default; a person can mark one as a non-candidate to drop it from comparison.
 _Avoid_: challenger, top-k, best trial
+
+**Retrained Candidate**:
+The **Candidate** of a cross-validated **Experiment**: the best **Trial**'s hyperparameters trained once more, from fresh weights, on every **Item** outside the **Test set**, for a fixed number of epochs the **Project** chooses a rule for from the **Folds**' best epochs. No **Validation set** is held out, so nothing stops it early. It is scored on the **Test set** like any **Candidate**.
+_Avoid_: final model, refit, best trial
 
 **Champion**:
 The **Candidate** a person picks as a **Project**'s model, after comparing **Candidates** across **Experiments**. It is never chosen automatically, so a leaky **Dataset Variant**'s high score can't win by default.

@@ -345,11 +345,20 @@ def test_folds_divide_the_non_test_records_and_never_touch_the_test_set(
     variant = _draft(source_manifest)
     variant.finalize(store, item_store)
 
+    folds = variant.folds(k)
+
     def dataset(set_name: SetName, **fold: int) -> object:
-        make = variant.fold_dataset if fold else variant.torch_dataset
-        return make(
+        if fold:
+            return variant.fold_dataset(
+                set_name,
+                folds=folds,
+                **fold,
+                item_store_root=item_store,
+                pipeline=torch.tensor,
+                classes=["a", "b"],
+            )
+        return variant.torch_dataset(
             set_name,
-            **fold,
             item_store_root=item_store,
             pipeline=torch.tensor,
             classes=["a", "b"],
@@ -362,8 +371,8 @@ def test_folds_divide_the_non_test_records_and_never_touch_the_test_set(
     )
     validations = []
     for fold in range(k):
-        training = _paths(dataset(SetName.TRAINING, k=k, fold=fold))
-        validation = _paths(dataset(SetName.VALIDATION, k=k, fold=fold))
+        training = _paths(dataset(SetName.TRAINING, fold=fold))
+        validation = _paths(dataset(SetName.VALIDATION, fold=fold))
         assert training | validation == non_test
         assert not training & validation
         assert not (training | validation) & test
@@ -389,10 +398,25 @@ def test_a_fold_has_no_test_set_and_is_one_of_k(
         "classes": ["a", "b"],
     }
 
+    folds = variant.folds(2)
+
     with pytest.raises(ValueError, match="no Test set"):
-        variant.fold_dataset(SetName.TEST, k=2, fold=0, **common)
+        variant.fold_dataset(SetName.TEST, folds=folds, fold=0, **common)
     with pytest.raises(ValueError, match="not one of the 2 folds"):
-        variant.fold_dataset(SetName.TRAINING, k=2, fold=2, **common)
+        variant.fold_dataset(SetName.TRAINING, folds=folds, fold=2, **common)
+    with pytest.raises(ValueError, match="draw them with folds"):
+        variant.fold_dataset(SetName.TRAINING, folds=folds[1:], fold=0, **common)
+
+
+def test_folds_are_seeded_by_the_variant_unless_another_seed_is_given(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """The variant's seed by default; an explicit seed draws other folds."""
+    variant = _draft(source_manifest)
+    variant.finalize(store, item_store)
+
+    assert variant.folds(4).equals(variant.folds(4, seed=variant.spec.seed))
+    assert not variant.folds(4).equals(variant.folds(4, seed=1))
 
 
 def test_a_draft_does_not_feed_an_experiment(source_manifest: pd.DataFrame) -> None:

@@ -410,33 +410,35 @@ class DatasetVariant:
             classes=classes,
         )
 
-    def folds(self, k: int) -> pd.Series:
+    def folds(self, k: int, *, seed: int | None = None) -> pd.Series:
         """Return the cross-validation fold of each non-Test Record, 0 to k-1.
 
         The Training and Validation sets are pooled and divided into `k` folds
-        by `draw_folds`, seeded with the variant's seed, so the same variant
-        and `k` always give the same folds. The Test set is in none of them.
-        Raise `SplitError` if the non-Test Records hold fewer than `k` Groups.
+        by `draw_folds`, seeded with `seed`, or the variant's own seed if None,
+        so the same variant, `k` and seed always give the same folds. The Test
+        set is in none of them. Raise `SplitError` if the non-Test Records
+        hold fewer than `k` Groups.
         """
         manifest = self._manifest
         return draw_folds(
             manifest[manifest["set"] != SetName.TEST.value],
             k=k,
-            seed=self._spec.seed,
+            seed=self._spec.seed if seed is None else seed,
         )
 
     def fold_dataset(  # noqa: PLR0913 - a fold, a set, and torch_dataset's own
         self,
         set_name: SetName,
         *,
-        k: int,
+        folds: pd.Series,
         fold: int,
         item_store_root: pathlib.Path,
         pipeline: Callable[[pathlib.Path], torch.Tensor],
         classes: Sequence[str],
     ) -> LazyImageDataset:
-        """Return one set of fold `fold` of `k` (`folds`), as `torch_dataset` would.
+        """Return one set of fold `fold` of `folds`, as `torch_dataset` would.
 
+        `folds` is what `folds` returned, drawn once and passed for every fold.
         Its Validation set is the fold's Records; its Training set, every other
         non-Test Record. It never holds a Test set Record: ask for the Test
         set with `torch_dataset`.
@@ -445,12 +447,19 @@ class DatasetVariant:
         if set_name is SetName.TEST:
             msg = "A fold has no Test set; the Test set is the variant's own"
             raise ValueError(msg)
+        non_test = (self._manifest["set"] != SetName.TEST.value).to_numpy()
+        if len(folds) != non_test.sum():
+            msg = (
+                f"The folds name {len(folds)} Records, but the variant has "
+                f"{non_test.sum()} outside the Test set; draw them with folds()"
+            )
+            raise ValueError(msg)
+        k = int(folds.max()) + 1
         if not 0 <= fold < k:
             msg = f"Fold {fold} is not one of the {k} folds, 0 to {k - 1}"
             raise ValueError(msg)
-        non_test = (self._manifest["set"] != SetName.TEST.value).to_numpy()
         fold_of = np.full(len(self._manifest), -1)
-        fold_of[non_test] = self.folds(k).to_numpy()
+        fold_of[non_test] = folds.to_numpy()
         in_fold = fold_of == fold
         return self._torch_dataset(
             in_fold if set_name is SetName.VALIDATION else non_test & ~in_fold,

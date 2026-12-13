@@ -323,7 +323,7 @@ def test_a_cross_validated_run_logs_folds_and_registers_a_retrained_candidate(
         for found in client.search_runs([candidate.info.experiment_id])
         if found.data.tags["run_type"] == "trial"
     ]
-    assert {"fold_0-val_f1", "fold_1-val_f1"} <= set(trial.data.metrics)
+    assert {"fold_0_val_f1", "fold_1_val_f1"} <= set(trial.data.metrics)
     folds = [trial.data.metrics[f"fold_{fold}_best_val_f1"] for fold in (0, 1)]
     assert trial.data.metrics["best_val_f1"] == pytest.approx(sum(folds) / 2)
 

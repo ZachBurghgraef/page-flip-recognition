@@ -40,6 +40,7 @@ from ml_framework.experiments.runner import (
     NoCandidateError,
     RunOptions,
     StudyResult,
+    median_best_epochs,
     run,
     source_tags,
 )
@@ -71,6 +72,7 @@ __all__ = [
     "check",
     "group_bootstrap",
     "load_declaration",
+    "median_best_epochs",
     "metric_choice",
     "run",
     "smoke_check",

@@ -80,9 +80,17 @@ def metric_choice(metric_set: MetricSet) -> type[enum.StrEnum]:
 
 
 class CrossValidation(Declared):
-    """Train each Trial on `k` folds of the non-Test examples (#11)."""
+    """Train each Trial on `k` folds of the non-Test examples (#11).
+
+    The folds are drawn with `seed`, or with the Dataset Variant's own seed
+    (the one its Split was drawn with) if None.
+    """
 
     k: int = Field(default=DEFAULT_K, ge=2, description="The number of folds.")
+    seed: int | None = Field(
+        default=None,
+        description="The seed the folds are drawn with; None uses the variant's.",
+    )
 
 
 class StudySettings(Declared):
