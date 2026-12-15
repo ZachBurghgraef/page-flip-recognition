@@ -47,7 +47,7 @@ from ml_framework.profile import (
     profile_dataset,
 )
 from ml_framework.project_store import ProjectStore
-from ml_framework.splits import draw_split
+from ml_framework.splits import draw_folds, draw_split
 from ml_framework.tracking import terminating
 from ml_framework.validation_plan import recommendation, split_problems
 
@@ -463,6 +463,81 @@ class DatasetVariant:
         Raise `FinalizedVariantError` for a draft, and `NotImplementedError`
         for a Group-unit variant, which isn't loaded yet.
         """
+        in_set = self._manifest["set"] == SetName(set_name).value
+        return self._torch_dataset(
+            in_set.to_numpy(),
+            item_store_root=item_store_root,
+            pipeline=pipeline,
+            classes=classes,
+        )
+
+    def folds(self, k: int, *, seed: int | None = None) -> pd.Series:
+        """Return the cross-validation fold of each non-Test Record, 0 to k-1.
+
+        The Training and Validation sets are pooled and divided into `k` folds
+        by `draw_folds`, seeded with `seed`, or the variant's own seed if None,
+        so the same variant, `k` and seed always give the same folds. The Test
+        set is in none of them. Raise `SplitError` if the non-Test Records
+        hold fewer than `k` Groups.
+        """
+        manifest = self._manifest
+        return draw_folds(
+            manifest[manifest["set"] != SetName.TEST.value],
+            k=k,
+            seed=self._spec.seed if seed is None else seed,
+        )
+
+    def fold_dataset(  # noqa: PLR0913 - a fold, a set, and torch_dataset's own
+        self,
+        set_name: SetName,
+        *,
+        folds: pd.Series,
+        fold: int,
+        item_store_root: pathlib.Path,
+        pipeline: Callable[[pathlib.Path], torch.Tensor],
+        classes: Sequence[str],
+    ) -> LazyImageDataset:
+        """Return one set of fold `fold` of `folds`, as `torch_dataset` would.
+
+        `folds` is what `folds` returned, drawn once and passed for every fold.
+        Its Validation set is the fold's Records; its Training set, every other
+        non-Test Record. It never holds a Test set Record: ask for the Test
+        set with `torch_dataset`.
+        """
+        set_name = SetName(set_name)
+        if set_name is SetName.TEST:
+            msg = "A fold has no Test set; the Test set is the variant's own"
+            raise ValueError(msg)
+        non_test = (self._manifest["set"] != SetName.TEST.value).to_numpy()
+        if len(folds) != non_test.sum():
+            msg = (
+                f"The folds name {len(folds)} Records, but the variant has "
+                f"{non_test.sum()} outside the Test set; draw them with folds()"
+            )
+            raise ValueError(msg)
+        k = int(folds.max()) + 1
+        if not 0 <= fold < k:
+            msg = f"Fold {fold} is not one of the {k} folds, 0 to {k - 1}"
+            raise ValueError(msg)
+        fold_of = np.full(len(self._manifest), -1)
+        fold_of[non_test] = folds.to_numpy()
+        in_fold = fold_of == fold
+        return self._torch_dataset(
+            in_fold if set_name is SetName.VALIDATION else non_test & ~in_fold,
+            item_store_root=item_store_root,
+            pipeline=pipeline,
+            classes=classes,
+        )
+
+    def _torch_dataset(
+        self,
+        records: np.ndarray,
+        *,
+        item_store_root: pathlib.Path,
+        pipeline: Callable[[pathlib.Path], torch.Tensor],
+        classes: Sequence[str],
+    ) -> LazyImageDataset:
+        """Return the Records the mask `records` picks as a torch Dataset, in order."""
         if not self._finalized:
             msg = "Only a finalized Dataset Variant feeds an Experiment"
             raise FinalizedVariantError(msg)
@@ -470,14 +545,14 @@ class DatasetVariant:
             msg = f"Loading a {self._spec.unit}-unit Dataset Variant"
             raise NotImplementedError(msg)
         index = {label: position for position, label in enumerate(classes)}
-        records = self._manifest[self._manifest["set"] == SetName(set_name).value]
-        unknown = sorted(set(records["label"].astype(str)) - set(index))
+        chosen = self._manifest[records]
+        unknown = sorted(set(chosen["label"].astype(str)) - set(index))
         if unknown:
             msg = f"Labels {unknown} are not among the classes {list(classes)}"
             raise ValueError(msg)
         return LazyImageDataset(
-            image_paths=[find_item(item_store_root, h) for h in records["file_hash"]],
-            labels=[index[str(label)] for label in records["label"]],
+            image_paths=[find_item(item_store_root, h) for h in chosen["file_hash"]],
+            labels=[index[str(label)] for label in chosen["label"]],
             pipeline=pipeline,
         )
 

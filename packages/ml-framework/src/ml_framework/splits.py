@@ -6,9 +6,13 @@ Strategy names one, is drawn the same way from what remains. With a Holdout,
 the Test set is exactly the Items of the named Waves and the Validation set is
 drawn from the other Waves.
 
+`draw_folds` divides Records into the k folds of cross-validation the same
+way: seeded, stratified by label, and grouped by Group, so no Group is in two
+folds.
+
 What is guaranteed is reproducibility: the same Manifest (in any Record order)
-and seed give the same Split. A Split that puts one Group in two sets leaks; it
-is refused unless the caller allows it.
+and seed give the same Split, and the same folds. A Split that puts one Group
+in two sets leaks; it is refused unless the caller allows it.
 
 The Manifest needs `file_hash`, `label` and `group` columns, and `wave` when a
 Holdout is named. An Item with no Group (a blank `group`) is its own Group.
@@ -86,6 +90,37 @@ def draw_split(
         )
         raise LeakingSplitError(msg)
     return split
+
+
+def draw_folds(manifest: pd.DataFrame, *, k: int, seed: int) -> pd.Series:
+    """Return the fold, 0 to k-1, of each Record of `manifest`, aligned with its index.
+
+    The folds are scikit-learn's `StratifiedGroupKFold`, shuffled with `seed`:
+    each holds about 1/k of the Records with about the label ratio of the
+    whole, and every Record of a Group is in the same fold. The same Records,
+    in any order, and seed give the same folds. Raise `SplitError` if there
+    are fewer than `k` Groups, or `k` is below 2.
+    """
+    if k < 2:  # noqa: PLR2004 - two folds are the fewest that cross-validate
+        msg = f"Cross-validation needs at least 2 folds; k={k} is declared"
+        raise SplitError(msg)
+    ordered = canonical_order(manifest.reset_index(drop=True))
+    groups = effective_groups(ordered)
+    if groups.nunique() < k:
+        msg = (
+            f"{k} folds need at least {k} Groups to draw from; "
+            f"there are {groups.nunique()}"
+        )
+        raise SplitError(msg)
+    splitter = StratifiedGroupKFold(n_splits=k, shuffle=True, random_state=seed)
+    labels = ordered["label"].astype(str)
+    folds = np.zeros(len(ordered), dtype=int)
+    for fold, (_, members) in enumerate(
+        splitter.split(np.zeros(len(ordered)), labels, groups)
+    ):
+        folds[members] = fold
+    by_position = pd.Series(folds, index=ordered.index).sort_index()
+    return pd.Series(by_position.to_numpy(), index=manifest.index, name="fold")
 
 
 def _share_of_rest(strategy: SplitStrategy) -> Fraction:

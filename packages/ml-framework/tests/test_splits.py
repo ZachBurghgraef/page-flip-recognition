@@ -7,7 +7,7 @@ import pytest
 
 from ml_framework.manifest import leaking_groups
 from ml_framework.profile import SetName, SplitStrategy
-from ml_framework.splits import LeakingSplitError, SplitError, draw_split
+from ml_framework.splits import LeakingSplitError, SplitError, draw_folds, draw_split
 
 SEVENTY_TEN_TWENTY = SplitStrategy(
     name="70/10/20",
@@ -180,3 +180,60 @@ def test_an_item_with_no_group_is_its_own_group() -> None:
 
     assert (split["set"] == "test").sum() == 40 // 5
     assert leaking_groups(split) == []
+
+
+@pytest.mark.parametrize("k", [2, 3, 5])
+def test_folds_never_share_a_group(k: int) -> None:
+    """Every Record of a Group is in one fold, and every fold is used."""
+    manifest = _manifest()
+
+    folds = draw_folds(manifest, k=k, seed=0)
+
+    assert folds.index.equals(manifest.index)
+    assert sorted(folds.unique()) == list(range(k))
+    assert manifest.assign(fold=folds).groupby("group")["fold"].nunique().max() == 1
+
+
+@pytest.mark.parametrize("k", [3, 5])
+def test_each_fold_keeps_the_label_ratio(k: int) -> None:
+    """Imbalanced 1:2 labels: each fold's share of `a` is within 5 points of 1/3."""
+    manifest = _manifest(groups=60).assign(
+        label=lambda m: ["a" if int(g[1:]) % 3 == 0 else "b" for g in m["group"]]
+    )
+
+    folds = draw_folds(manifest, k=k, seed=0)
+
+    share_of_a = (manifest["label"] == "a").groupby(folds).mean()
+    assert share_of_a.sub(1 / 3).abs().max() <= 0.05  # noqa: PLR2004
+    sizes = folds.value_counts()
+    assert sizes.max() - sizes.min() <= 2 * 4  # within two Groups of four Items
+
+
+def test_folds_are_the_same_in_any_record_order_and_change_with_the_seed() -> None:
+    """Reproducible from the Records and seed alone, as a Split is."""
+    manifest = _manifest()
+    shuffled = manifest.sample(frac=1, random_state=1)
+
+    folds = draw_folds(manifest, k=5, seed=0)
+    again = draw_folds(shuffled, k=5, seed=0)
+    reseeded = draw_folds(manifest, k=5, seed=1)
+
+    by_hash = dict(zip(manifest["file_hash"], folds, strict=True))
+    assert dict(zip(shuffled["file_hash"], again, strict=True)) == by_hash
+    assert not reseeded.equals(folds)
+
+
+def test_an_item_without_a_group_is_its_own_group_in_the_folds() -> None:
+    """Blank Groups don't pool together: 20 ungrouped Items fill 5 folds."""
+    manifest = _manifest(groups=20, items_per_group=1).assign(group="")
+
+    folds = draw_folds(manifest, k=5, seed=0)
+
+    assert folds.value_counts().to_dict() == dict.fromkeys(range(5), 4)
+
+
+@pytest.mark.parametrize(("k", "match"), [(1, "at least 2 folds"), (7, "there are 6")])
+def test_folds_need_two_and_no_more_than_the_groups(k: int, match: str) -> None:
+    """Six Groups can't make seven folds, and one fold doesn't cross-validate."""
+    with pytest.raises(SplitError, match=match):
+        draw_folds(_manifest(groups=6), k=k, seed=0)

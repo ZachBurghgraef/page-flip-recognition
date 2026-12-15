@@ -370,6 +370,96 @@ def test_a_finalized_variant_serves_each_set_from_the_item_store(
     assert label.dtype == torch.long
 
 
+def _paths(dataset: object) -> set[pathlib.Path]:
+    return set(dataset.image_paths)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("k", [2, 3, 5])
+def test_folds_divide_the_non_test_records_and_never_touch_the_test_set(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path, k: int
+) -> None:
+    """Each fold's Validation set is one fold; its Training set, the rest.
+
+    The k Validation sets together are exactly the Training and Validation
+    sets, and no fold holds a Test set Item or shares a Group across its sets.
+    """
+    variant = _draft(source_manifest)
+    variant.finalize(store, item_store)
+
+    folds = variant.folds(k)
+
+    def dataset(set_name: SetName, **fold: int) -> object:
+        if fold:
+            return variant.fold_dataset(
+                set_name,
+                folds=folds,
+                **fold,
+                item_store_root=item_store,
+                pipeline=torch.tensor,
+                classes=["a", "b"],
+            )
+        return variant.torch_dataset(
+            set_name,
+            item_store_root=item_store,
+            pipeline=torch.tensor,
+            classes=["a", "b"],
+        )
+
+    test = _paths(dataset(SetName.TEST))
+    non_test = _paths(dataset(SetName.TRAINING)) | _paths(dataset(SetName.VALIDATION))
+    hash_group = dict(
+        zip(variant.manifest["file_hash"], variant.manifest["group"], strict=True)
+    )
+    validations = []
+    for fold in range(k):
+        training = _paths(dataset(SetName.TRAINING, fold=fold))
+        validation = _paths(dataset(SetName.VALIDATION, fold=fold))
+        assert training | validation == non_test
+        assert not training & validation
+        assert not (training | validation) & test
+        groups = {hash_group[p.stem] for p in training}
+        assert not groups & {hash_group[p.stem] for p in validation}
+        validations.append(validation)
+    assert set().union(*validations) == non_test
+    assert sum(len(v) for v in validations) == len(non_test)
+    assert variant.folds(k).index.equals(
+        variant.manifest.index[variant.manifest["set"] != "test"]
+    )
+
+
+def test_a_fold_has_no_test_set_and_is_one_of_k(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """The Test set is the variant's own; a fold number must be 0 to k-1."""
+    variant = _draft(source_manifest)
+    variant.finalize(store, item_store)
+    common = {
+        "item_store_root": item_store,
+        "pipeline": torch.tensor,
+        "classes": ["a", "b"],
+    }
+
+    folds = variant.folds(2)
+
+    with pytest.raises(ValueError, match="no Test set"):
+        variant.fold_dataset(SetName.TEST, folds=folds, fold=0, **common)
+    with pytest.raises(ValueError, match="not one of the 2 folds"):
+        variant.fold_dataset(SetName.TRAINING, folds=folds, fold=2, **common)
+    with pytest.raises(ValueError, match="draw them with folds"):
+        variant.fold_dataset(SetName.TRAINING, folds=folds[1:], fold=0, **common)
+
+
+def test_folds_are_seeded_by_the_variant_unless_another_seed_is_given(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """The variant's seed by default; an explicit seed draws other folds."""
+    variant = _draft(source_manifest)
+    variant.finalize(store, item_store)
+
+    assert variant.folds(4).equals(variant.folds(4, seed=variant.spec.seed))
+    assert not variant.folds(4).equals(variant.folds(4, seed=1))
+
+
 def test_a_draft_does_not_feed_an_experiment(source_manifest: pd.DataFrame) -> None:
     """Only finalized variants feed an Experiment."""
     with pytest.raises(FinalizedVariantError):
