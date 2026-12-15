@@ -8,6 +8,9 @@ is its own model, so an editor autocompletes them and Pydantic rejects a
 missing field as it is written. A declaration round-trips through JSON and
 exports a JSON Schema.
 
+Parsing refuses `CrossValidation(k)` with a neural-network Architecture
+(ADR 0007).
+
 Parsing needs no data. What only the Dataset Variant can tell, its Unit,
 whether it is finalized and whether its Split Strategy and the declared `k`
 can run at all, is checked by `ExperimentDeclaration.validate_variant`, which
@@ -83,7 +86,7 @@ class CrossValidation(Declared):
     """Train each Trial on `k` folds of the non-Test examples (#11).
 
     The folds are drawn with `seed`, or with the Dataset Variant's own seed
-    (the one its Split was drawn with) if None.
+    (the one its Split was drawn with) if None. See ADR 0007.
     """
 
     k: int = Field(default=DEFAULT_K, ge=2, description="The number of folds.")
@@ -230,7 +233,9 @@ class ExperimentDeclaration(Declared):
     search_space: dict[str, Bounds] = Field(default_factory=dict)
     study: StudySettings
     cross_validation: CrossValidation | None = Field(
-        description="None, or CrossValidation(k) to train each Trial on k folds."
+        description=(
+            "None, or CrossValidation(k) to train each Trial on k folds (ADR 0007)."
+        )
     )
     training: TrainingSettings
     check: bool = Field(
@@ -262,6 +267,23 @@ class ExperimentDeclaration(Declared):
         if problems:
             msg = "search_space must narrow the Architecture's default: " + "; ".join(
                 problems
+            )
+            raise ValueError(msg)
+        return self
+
+    @model_validator(mode="after")
+    def _no_cross_validation_for_a_neural_network(self) -> Self:
+        if self.cross_validation is None:
+            return self
+        architecture = self.architecture_class()
+        if architecture.neural_network:
+            msg = (
+                f"Cross-validation is not offered for training a neural network, "
+                f"and Architecture {architecture.name!r} is one: declare "
+                "cross_validation=None and validate on the Dataset Variant's "
+                "Validation set. How cross-validation should choose the "
+                "Candidate's epochs, seed its folds and score its Trials is still "
+                "open for neural networks (ADR 0007)"
             )
             raise ValueError(msg)
         return self

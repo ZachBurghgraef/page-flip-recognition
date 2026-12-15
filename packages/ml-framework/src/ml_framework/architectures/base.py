@@ -4,7 +4,8 @@ The only contract the ML Framework sets is shape. An Architecture is built
 from the per-example `input_shape` the Data Pipeline outputs and the
 `num_outputs` the Project asks for, and maps (batch, *input_shape) to
 (batch, num_outputs). It declares its `name`, the `unit` it accepts, the
-`input_rank` it accepts, and its default `search_space`.
+`input_rank` it accepts, its default `search_space`, and whether it is a
+`neural_network` (ADR 0007).
 
 How it is trained (loss, optimizer, metrics) is not the Architecture's: the
 Project injects `TrainingComponents`. Each set's metrics and loss are logged
@@ -54,6 +55,9 @@ class Architecture(L.LightningModule, abc.ABC):
     # One example's shape for `example_input`; None gives EXAMPLE_SIZE along
     # every axis of `input_rank`. Set it only when that doesn't fit.
     example_input_shape: ClassVar[tuple[int, ...] | None] = None
+    # Whether it is a neural network: True for any that builds a torch
+    # network; only a non-network model sets it False (ADR 0007).
+    neural_network: ClassVar[bool] = True
 
     def __init__(
         self,

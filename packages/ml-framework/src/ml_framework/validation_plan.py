@@ -2,9 +2,12 @@
 
 A Dataset Variant fixes the shares when it is built; an Experiment declaration
 chooses `k` (or no cross-validation). Both are a person's choices. The ML
-Framework only recommends: a `k` that splits the non-Test examples
-Training:Validation as the Split Strategy did, and a 70/10/20 Split (70:10
-of the remaining Waves, with a Holdout). It refuses only what can't run at all.
+Framework only recommends: a 70/10/20 Split (70:10 of the remaining Waves,
+with a Holdout) when a variant is built, and, once a `k` is declared, the one
+that splits the non-Test examples Training:Validation as the Split Strategy
+did. It refuses only what can't run at all.
+
+A variant's recommendation names no `k` (ADR 0007).
 
 The Test set comes from exactly one place: the Split Strategy's Test share,
 or a Holdout's Waves. `split_problems` refuses neither or both.
@@ -117,7 +120,8 @@ class ValidationPlan(BaseModel):
             problems.append(
                 f"Split Strategy {self.strategy.name!r} has no Validation set and "
                 "no cross-validation is declared, so nothing drives early "
-                "stopping or scores a Trial: declare CrossValidation(k=...)"
+                "stopping or scores a Trial: build a Dataset Variant whose Split "
+                "Strategy has a Validation share (ADR 0007)"
             )
         return problems
 
@@ -136,14 +140,12 @@ class ValidationPlan(BaseModel):
 def recommendation(
     strategy: SplitStrategy, holdout: Collection[str] | None = None
 ) -> dict[str, str]:
-    """Return the recommended Split Strategy and `k` for a variant drawn by `strategy`.
+    """Return the recommended Split Strategy for a variant drawn by `strategy`.
 
-    Shown and logged when a Dataset Variant is built, as advice only.
+    Shown and logged when a Dataset Variant is built, as advice only. It
+    recommends no cross-validation `k` (ADR 0007).
     """
     plan = ValidationPlan(
         strategy=strategy, holdout=None if holdout is None else tuple(holdout)
     )
-    return {
-        "recommended_split": plan.recommended_split.name,
-        "recommended_k": str(plan.recommended_k),
-    }
+    return {"recommended_split": plan.recommended_split.name}

@@ -157,13 +157,10 @@ def test_the_check_command_checks_each_file(
 ) -> None:
     """`python -m page_flip_recognition.experiment check FILE`, on its own stores.
 
-    It declares 5 folds on 70/10/20: that runs, with k=8 recommended.
+    70/10/20 with its Validation set runs, with nothing to recommend.
     """
     store, item_store, run_id = frame_grouped
-    declared = load(EXAMPLE).model_dump(mode="json") | {
-        "dataset_run_id": run_id,
-        "cross_validation": {"k": 5},
-    }
+    declared = load(EXAMPLE).model_dump(mode="json") | {"dataset_run_id": run_id}
     path = tmp_path / "noise.py"
     path.write_text(
         "from page_flip_recognition.experiment import Experiment\n"
@@ -183,8 +180,6 @@ def test_the_check_command_checks_each_file(
 
     assert capsys.readouterr().out == (
         f"{path}: ok, input (1, 512, 512), batch (2, 1, 512, 512) -> (2, 1)\n"
-        "  recommended: k=8 would fold Training:Validation as Split Strategy "
-        "'70/10/20' was drawn and profiled; k=5 is declared\n"
     )
 
 
@@ -260,70 +255,39 @@ def test_the_run_command_runs_a_study_and_registers_its_candidate(
     assert trial.data.params["training_components_hash"] == (TRAINING_COMPONENTS.hash())
 
 
-def test_a_cross_validated_run_logs_folds_and_registers_a_retrained_candidate(
-    frame_grouped: tuple[ProjectStore, pathlib.Path, str],
-    tmp_path: pathlib.Path,
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("command", ["check", "run"])
+def test_a_cross_validated_declaration_is_refused_before_anything_runs(
+    tmp_path: pathlib.Path, command: str
 ) -> None:
-    """`run FILE` with `CrossValidation(k=2)`: one Trial, two folds of one epoch.
+    """Cross-validation isn't offered for BaselineCNN, a neural network (ADR 0007).
 
-    Each fold's metrics are on the Trial run; the one registered Candidate is
-    a `candidate` run that retrained on every non-Test Frame, with no
-    Validation set held out.
+    Loading the file refuses it, so no store is opened and nothing is logged.
     """
-    store, item_store, run_id = frame_grouped
-    declared = load(EXAMPLE).model_dump(mode="json") | {
-        "dataset_run_id": run_id,
-        "cross_validation": {"k": 2},
-        "study": {"n_trials": 1, "objective": "f1", "direction": "maximize"},
-        "training": {"max_epochs": 1, "early_stopping_patience": 1},
-        "data_pipeline": {
-            "stages": [
-                {"stage": "image_source"},
-                {"stage": "grayscale"},
-                {"stage": "resize", "height": 16, "width": 16},
-                {"stage": "normalize", "mean": 0.5, "std": 0.5},
-            ]
-        },
-    }
+    declared = load(EXAMPLE).model_dump(mode="json") | {"cross_validation": {"k": 5}}
     path = tmp_path / "noise_cv.py"
     path.write_text(
         "from page_flip_recognition.experiment import Experiment\n"
         f"EXPERIMENT = Experiment.model_validate({declared!r})\n"
     )
-    project_store = ProjectStore(tmp_path / "run-store")
-    shutil.copytree(store.root, project_store.root)
+    project_store = tmp_path / "run-store"
 
-    main(
-        [
-            "run",
-            str(path),
-            "--project-store-root",
-            str(project_store.root),
-            "--item-store-root",
-            str(item_store),
-        ]
-    )
+    with pytest.raises(
+        ValidationError,
+        match="Cross-validation is not offered for training a neural network, "
+        "and Architecture 'baseline_cnn' is one",
+    ):
+        main(
+            [
+                command,
+                str(path),
+                "--project-store-root",
+                str(project_store),
+                "--item-store-root",
+                str(tmp_path / "item-store"),
+            ]
+        )
 
-    summary = capsys.readouterr().out.splitlines()[-1]
-    assert summary.startswith(f"{path}: Candidate is Trial 0 (run ")
-    client = MlflowClient(tracking_uri=project_store.tracking_uri)
-    [version] = client.search_model_versions(f"name = '{declared['name']}'")
-    candidate = client.get_run(version.run_id)
-    assert candidate.data.tags["run_type"] == "candidate"
-    assert candidate.data.params["epochs"] == "1"
-    assert "val_f1" not in candidate.data.metrics
-    assert "test_f1" in candidate.data.metrics
-    study = client.get_run(candidate.data.tags["mlflow.parentRunId"])
-    assert study.data.tags["run_type"] == "study"
-    [trial] = [
-        found
-        for found in client.search_runs([candidate.info.experiment_id])
-        if found.data.tags["run_type"] == "trial"
-    ]
-    assert {"fold_0_val_f1", "fold_1_val_f1"} <= set(trial.data.metrics)
-    folds = [trial.data.metrics[f"fold_{fold}_best_val_f1"] for fold in (0, 1)]
-    assert trial.data.metrics["best_val_f1"] == pytest.approx(sum(folds) / 2)
+    assert not project_store.exists()
 
 
 def test_page_flips_run_options_are_its_own_choices() -> None:

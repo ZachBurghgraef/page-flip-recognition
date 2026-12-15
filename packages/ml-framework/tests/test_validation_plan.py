@@ -52,10 +52,17 @@ def test_any_split_and_k_with_a_validation_set_can_run(k: int | None) -> None:
 
 
 def test_no_validation_set_needs_cross_validation() -> None:
-    """Without either, nothing drives early stopping or scores a Trial."""
+    """Without either, nothing drives early stopping or scores a Trial.
+
+    Cross-validation isn't offered for a neural network, so the advice is a
+    Validation share (ADR 0007).
+    """
     no_validation = _strategy(80, 0, 20)
 
-    assert "no Validation set" in ValidationPlan(strategy=no_validation).problems()[0]
+    [problem] = ValidationPlan(strategy=no_validation).problems()
+    assert "no Validation set" in problem
+    assert "whose Split Strategy has a Validation share" in problem
+    assert "CrossValidation(k" not in problem
     assert ValidationPlan(strategy=no_validation, k=3).problems() == []
 
 
@@ -76,13 +83,10 @@ def test_a_k_other_than_the_recommended_one_is_advised_on() -> None:
     assert "k=5 is declared" in advice
 
 
-def test_a_variant_build_is_recommended_70_10_20_and_its_k() -> None:
-    """Shown and logged when a Dataset Variant is built."""
+def test_a_variant_build_is_recommended_70_10_20_and_no_k() -> None:
+    """Shown and logged when a Dataset Variant is built; no k (ADR 0007)."""
     assert RECOMMENDED_SPLIT.name == "70/10/20"
-    assert recommendation(_strategy(60, 20, 20)) == {
-        "recommended_split": "70/10/20",
-        "recommended_k": "4",
-    }
+    assert recommendation(_strategy(60, 20, 20)) == {"recommended_split": "70/10/20"}
 
 
 @pytest.mark.parametrize(
@@ -114,6 +118,5 @@ def test_a_holdout_with_training_and_validation_shares_can_run() -> None:
 def test_a_holdout_variant_is_recommended_70_10() -> None:
     """With a Holdout, only the Training:Validation shares are recommended."""
     assert recommendation(_strategy(75, 25, 0), ("new",)) == {
-        "recommended_split": "70:10",
-        "recommended_k": "4",
+        "recommended_split": "70:10"
     }

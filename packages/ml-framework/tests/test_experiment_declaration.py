@@ -139,6 +139,11 @@ def _declare(**overrides: Any) -> DemoExperiment:  # noqa: ANN401
     return DemoExperiment(**_fields(**overrides))
 
 
+def _declare_on_base(**overrides: Any) -> ExperimentDeclaration:  # noqa: ANN401
+    """Declare on the base, for an Architecture registered after DemoExperiment."""
+    return ExperimentDeclaration(project="demo", **_fields(**overrides))
+
+
 def _errors(error: pytest.ExceptionInfo[ValidationError]) -> str:
     return str(error.value)
 
@@ -161,7 +166,6 @@ def test_a_declaration_holds_the_issues_settings() -> None:
 def test_a_declaration_round_trips_through_json() -> None:
     """`model_validate_json(model_dump_json(x)) == x`, narrowed Search Space too."""
     declaration = _declare(
-        cross_validation=CrossValidation(k=5),
         search_space={
             "hidden_size": ChoiceBounds(options=(32, 64)),
             "learning_rate": FloatRangeBounds(low=1e-4, high=1e-3, log=True),
@@ -186,13 +190,51 @@ def test_the_json_schema_lists_the_choices() -> None:
     assert set(schema["required"]) >= {"cross_validation", "study", "training"}
 
 
-def test_cross_validation_defaults_to_five_folds() -> None:
+def test_cross_validation_defaults_to_five_folds(classical_stand_in: str) -> None:
     """`k` is the person's choice; left out, it is 5."""
-    declaration = DemoExperiment.model_validate(
-        {**_declare().model_dump(), "cross_validation": {}}
+    declaration = ExperimentDeclaration.model_validate(
+        {
+            **_declare_on_base(architecture=classical_stand_in).model_dump(),
+            "cross_validation": {},
+        }
     )
 
     assert declaration.cross_validation == CrossValidation(k=5)
+
+
+@pytest.mark.parametrize("architecture", sorted(ARCHITECTURES))
+def test_cross_validation_is_refused_for_every_architecture(architecture: str) -> None:
+    """Every Architecture is a neural network, and none is offered it (ADR 0007)."""
+    assert ARCHITECTURES[architecture].neural_network is True
+    with pytest.raises(ValidationError) as error:
+        _declare(architecture=architecture, cross_validation=CrossValidation(k=5))
+
+    assert (
+        "Cross-validation is not offered for training a neural network, and "
+        f"Architecture {architecture!r} is one"
+    ) in _errors(error)
+    assert "declare cross_validation=None" in _errors(error)
+    assert "ADR 0007" in _errors(error)
+
+
+def test_cross_validation_is_refused_when_a_declaration_is_parsed() -> None:
+    """From JSON, as an API would send it: refused before any data is read."""
+    sent = json.loads(_declare().model_dump_json()) | {"cross_validation": {"k": 3}}
+
+    with pytest.raises(ValidationError, match="not offered for training a neural"):
+        DemoExperiment.model_validate_json(json.dumps(sent))
+
+
+def test_cross_validation_is_declared_for_an_architecture_that_is_no_network(
+    classical_stand_in: str,
+) -> None:
+    """The refusal is the Architecture's `neural_network`, nothing else."""
+    declaration = _declare_on_base(
+        architecture=classical_stand_in, cross_validation=CrossValidation(k=3)
+    )
+
+    parsed = ExperimentDeclaration.model_validate_json(declaration.model_dump_json())
+    assert parsed.cross_validation == CrossValidation(k=3)
 
 
 @pytest.mark.parametrize(
@@ -537,10 +579,16 @@ def test_any_k_runs_and_a_mismatched_one_is_only_advised(
     variant: str,
     k: int | None,
     recommendations: list[str],
+    classical_stand_in: str,
 ) -> None:
-    """The person chooses k; the recommended k only comes back as advice."""
-    declaration = _declare_for(
-        variants[variant], cross_validation=None if k is None else CrossValidation(k=k)
+    """The person chooses k; the recommended k only comes back as advice.
+
+    On the classical stand-in: no neural network is offered cross-validation.
+    """
+    declaration = _declare_on_base(
+        dataset_run_id=variants[variant].run_id,
+        architecture=classical_stand_in,
+        cross_validation=None if k is None else CrossValidation(k=k),
     )
 
     advice = declaration.validate_variant(variants[variant])

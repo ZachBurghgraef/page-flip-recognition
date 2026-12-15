@@ -59,19 +59,14 @@ def test_the_provider_folders_become_the_training_and_test_sets(
     }
 
 
-def test_page_flip_judges_issue_5s_three_split_strategies() -> None:
-    """70/10/20, 60/20/20 and cross-validation (20% Test, five folds)."""
+def test_page_flip_judges_only_split_strategies_with_a_validation_share() -> None:
+    """70/10/20 and 60/20/20; no cross-validation for a neural network (ADR 0007)."""
     assert {
         strategy.name: {str(s): str(share) for s, share in strategy.shares.items()}
         for strategy in PROFILE_POLICY.split_strategies
     } == {
         "70/10/20": {"training": "7/10", "validation": "1/10", "test": "1/5"},
         "60/20/20": {"training": "3/5", "validation": "1/5", "test": "1/5"},
-        "cross-validation": {
-            "training": "16/25",
-            "validation": "4/25",
-            "test": "1/5",
-        },
     }
     assert PROFILE_POLICY.fallback is not None
     assert (PROFILE_POLICY.fallback.preferred, PROFILE_POLICY.fallback.fallback) == (
@@ -132,7 +127,7 @@ def real_manifest(tmp_path_factory: pytest.TempPathFactory) -> pd.DataFrame:
     [
         # 1452 Flip Frames of 2989: 48.6%, inside 45-55%. Even 70/10/20's
         # Validation set holds floor(1452 / 10) = 145 Flip Frames.
-        (Unit.ITEM, 0.486, False, {"70/10/20", "60/20/20", "cross-validation"}),
+        (Unit.ITEM, 0.486, False, {"70/10/20", "60/20/20"}),
         # 65 Flip Recordings of 117 (65 + 52): 55.6%, outside 45-55%. 60/20/20
         # gives floor(52 / 5) = 10 Not-flip Recordings in Validation and Test.
         (Unit.GROUP, 0.556, True, set()),

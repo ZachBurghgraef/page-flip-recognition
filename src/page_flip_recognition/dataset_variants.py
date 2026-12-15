@@ -19,9 +19,10 @@ The Split Strategies and seed are page-flip's choices, made here by a person
 store (`paths.PROJECT_STORE_ROOT` by default): its Manifest under `variants/`
 and a run in MLflow's `datasets` experiment. Running again finalizes nothing
 twice: an unchanged variant returns its existing run. The command prints each
-variant's run ID, flags and recommended Split Strategy and cross-validation k
-(advice only). `--dry-run` only drafts them and prints the same, without run
-IDs, so a person can check them before anything is finalized.
+variant's run ID, flags and recommended Split Strategy (advice only; no
+cross-validation k, ML Framework ADR 0007). `--dry-run` only drafts them and
+prints the same, without run IDs, so a person can check them before anything
+is finalized.
 
 `--untrained-weights` embeds with untrained weights instead of the pretrained
 download, for smoke runs; the diversity measures then mean nothing.

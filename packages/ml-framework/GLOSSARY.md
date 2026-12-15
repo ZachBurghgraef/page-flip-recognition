@@ -87,7 +87,7 @@ The **Test set** is carved off first and is unseen until a model is finished. Th
 _Avoid_: using "val" and "test" interchangeably, evaluation set
 
 **Fold**:
-One of the k parts that cross-validation divides the pooled **Training set** and **Validation set** into, drawn seeded, stratified by label and grouped by **Group**, so no **Group** is in two **Folds** and the **Test set** is in none. Each **Trial** trains once per **Fold** from fresh weights: that **Fold** validates (early stopping and checkpoint choice), the others train. The **Trial**'s score is the mean of its **Folds**' best scores.
+One of the k parts that cross-validation divides the pooled **Training set** and **Validation set** into, drawn seeded, stratified by label and grouped by **Group**, so no **Group** is in two **Folds** and the **Test set** is in none. Each **Trial** trains once per **Fold** from fresh weights: that **Fold** validates (early stopping and checkpoint choice), the others train. The **Trial**'s score is the mean of its **Folds**' best scores. Cross-validation is not offered for training a neural network, which every **Architecture** today is (ADR 0007), so no **Experiment** draws **Folds** for now.
 _Avoid_: split (a **Split** is the three sets), partition, chunk
 
 **Holdout**:
@@ -95,7 +95,7 @@ The **Waves** a **Project** names to form a **Split**'s **Test set**, instead of
 _Avoid_: fresh data, new-data set, a fourth set
 
 **Split Strategy**:
-The shape of a **Split**: each set's share, such as 70/10/20 or 60/20/20, or, with a **Holdout** giving the **Test set**, only the **Training set** and **Validation set** shares, such as 70:10. It is always chosen by a person, and so is the number of cross-validation folds an **Experiment** uses; the **ML Framework** only recommends. The **Dataset Profile** says which shapes give every label enough examples, counted in the variant's **Unit**, in every set.
+The shape of a **Split**: each set's share, such as 70/10/20 or 60/20/20, or, with a **Holdout** giving the **Test set**, only the **Training set** and **Validation set** shares, such as 70:10. It is always chosen by a person; the **ML Framework** only recommends. Training a neural network takes a **Split Strategy** with a **Validation set** share: cross-validation is not offered for it (ADR 0007), so no **Fold** count is recommended or accepted. It stays for classical models, once the **ML Framework** supports them. The **Dataset Profile** says which shapes give every label enough examples, counted in the variant's **Unit**, in every set.
 _Avoid_: split config, fold setup
 
 **Dataset Profile**:
@@ -133,7 +133,7 @@ A research question worked on through many **Experiments**. It plugs its own dat
 _Avoid_: application, workspace, MLflow experiment
 
 **Architecture**:
-A distinct network family, such as a U-Net versus a PSPNet. It takes its input shape from the **Data Pipeline** and declares its own **Search Space**. Adding or repeating layers of the same family changes a hyperparameter, not the **Architecture**.
+A distinct model family, such as a U-Net versus a PSPNet. It takes its input shape from the **Data Pipeline** and declares its own **Search Space**, and whether it is a neural network. Every **Architecture** today is a network family; a classical model, one that is not a neural network, would be an **Architecture** too once the **ML Framework** supports one (ADR 0007). Adding or repeating layers of the same family changes a hyperparameter, not the **Architecture**.
 _Avoid_: net, model (when the untrained design is meant)
 
 **Search Space**:
@@ -156,7 +156,7 @@ The model an **Experiment** produces: its **Study**'s best **Trial**, or under c
 _Avoid_: challenger, top-k, best trial
 
 **Retrained Candidate**:
-The **Candidate** of a cross-validated **Experiment**: the best **Trial**'s hyperparameters trained once more, from fresh weights, on every **Item** outside the **Test set**, for a fixed number of epochs the **Project** chooses a rule for from the **Folds**' best epochs. No **Validation set** is held out, so nothing stops it early. It is scored on the **Test set** like any **Candidate**.
+The **Candidate** of a cross-validated **Experiment**: the best **Trial**'s hyperparameters trained once more, from fresh weights, on every **Item** outside the **Test set**, for a fixed number of epochs the **Project** chooses a rule for from the **Folds**' best epochs. No **Validation set** is held out, so nothing stops it early. It is scored on the **Test set** like any **Candidate**. No neural-network **Experiment** has one for now: how many epochs it should train, and whether to retrain once or keep the **Folds**' models, are still open for neural networks (ADR 0007).
 _Avoid_: final model, refit, best trial
 
 **Champion**:

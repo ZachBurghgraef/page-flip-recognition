@@ -312,9 +312,10 @@ class DatasetVariant:
 
     @property
     def recommendation(self) -> dict[str, str]:
-        """Return the recommended Split Strategy and cross-validation `k`, as advice.
+        """Return the recommended Split Strategy, as advice.
 
-        Logged to MLflow as tags; nothing enforces them (`validation_plan`).
+        Logged to MLflow as tags; nothing enforces it (`validation_plan`). No
+        cross-validation `k` is recommended (ADR 0007).
         """
         return recommendation(self._spec.strategy, self._spec.holdout)
 
@@ -473,6 +474,8 @@ class DatasetVariant:
 
     def folds(self, k: int, *, seed: int | None = None) -> pd.Series:
         """Return the cross-validation fold of each non-Test Record, 0 to k-1.
+
+        See ADR 0007 for when it is used.
 
         The Training and Validation sets are pooled and divided into `k` folds
         by `draw_folds`, seeded with `seed`, or the variant's own seed if None,

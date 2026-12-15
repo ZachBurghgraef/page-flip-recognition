@@ -421,9 +421,9 @@ ReadLog = list[pathlib.Path | str]
 
 @pytest.fixture(scope="module")
 def cross_validated(
-    tmp_path_factory: pytest.TempPathFactory,
+    tmp_path_factory: pytest.TempPathFactory, classical_stand_in_for_module: str
 ) -> tuple[tuple[ProjectStore, pathlib.Path, DatasetVariant], StudyResult, ReadLog]:
-    """Two Trials of two folds of one epoch, on CPU.
+    """Two Trials of two folds of one epoch, on CPU, of a classical stand-in.
 
     Every Item read is logged in order, with markers where the Candidate's
     retraining starts and ends and where its Test set scoring starts.
@@ -467,7 +467,10 @@ def cross_validated(
         patch.setattr(run_module, "check", logged_check)
         patch.setattr(check_module, "smoke_check", logged_smoke)
         declaration = _declare(
-            stores[2].run_id or "", cross_validation=CrossValidation(k=2), check=True
+            stores[2].run_id or "",
+            architecture=classical_stand_in_for_module,
+            cross_validation=CrossValidation(k=2),
+            check=True,
         )
         result = _run(stores, declaration)
     return stores, result, reads
@@ -580,7 +583,7 @@ def test_the_best_trials_fold_checkpoints_go_once_the_candidate_is_retrained(
 
 
 def test_the_project_chooses_the_fold_seed_and_how_long_the_candidate_retrains(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, classical_stand_in: str
 ) -> None:
     """The declared fold seed, and RunOptions. retrain rule and Registration."""
     stores = _finalize(tmp_path)
@@ -598,6 +601,7 @@ def test_the_project_chooses_the_fold_seed_and_how_long_the_candidate_retrains(
     monkeypatch.setattr(DatasetVariant, "folds", recorded)
     declaration = _declare(
         stores[2].run_id or "",
+        architecture=classical_stand_in,
         cross_validation=CrossValidation(k=2, seed=7),
         study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
         check=False,
@@ -626,11 +630,14 @@ def test_the_project_chooses_the_fold_seed_and_how_long_the_candidate_retrains(
 
 
 @pytest.mark.parametrize("k", [3, 5])
-def test_a_trial_scores_the_mean_of_its_k_folds(tmp_path: pathlib.Path, k: int) -> None:
+def test_a_trial_scores_the_mean_of_its_k_folds(
+    tmp_path: pathlib.Path, k: int, classical_stand_in: str
+) -> None:
     """Each of k folds is logged; the Trial and the Study score by their mean."""
     stores = _finalize(tmp_path)
     declaration = _declare(
         stores[2].run_id or "",
+        architecture=classical_stand_in,
         cross_validation=CrossValidation(k=k),
         study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
         check=False,
@@ -651,7 +658,7 @@ def test_a_trial_scores_the_mean_of_its_k_folds(tmp_path: pathlib.Path, k: int) 
 
 
 def test_every_fold_and_the_retrained_candidate_start_from_the_same_weights(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, classical_stand_in: str
 ) -> None:
     """Fresh weights from the Trial's seed each time: nothing carries between folds."""
     stores = _finalize(tmp_path)
@@ -666,6 +673,7 @@ def test_every_fold_and_the_retrained_candidate_start_from_the_same_weights(
     monkeypatch.setattr(run_module, "_network", recorded)
     declaration = _declare(
         stores[2].run_id or "",
+        architecture=classical_stand_in,
         cross_validation=CrossValidation(k=2),
         study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
         check=False,
@@ -680,12 +688,13 @@ def test_every_fold_and_the_retrained_candidate_start_from_the_same_weights(
 
 
 def test_a_cross_validated_trial_can_be_pruned_between_folds(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, classical_stand_in: str
 ) -> None:
     """Pruned on the mean of its first fold, it never trains the second."""
     stores = _finalize(tmp_path)
     declaration = _declare(
         stores[2].run_id or "",
+        architecture=classical_stand_in,
         cross_validation=CrossValidation(k=2),
         study=StudySettings(n_trials=1, objective="f1", direction="maximize"),
         check=False,
@@ -702,12 +711,15 @@ def test_a_cross_validated_trial_can_be_pruned_between_folds(
 
 
 def test_more_folds_than_non_test_groups_are_refused_before_any_run(
-    tmp_path: pathlib.Path,
+    tmp_path: pathlib.Path, classical_stand_in: str
 ) -> None:
     """Sixteen non-Test Groups can't make seventeen folds."""
     stores = _finalize(tmp_path)
     declaration = _declare(
-        stores[2].run_id or "", cross_validation=CrossValidation(k=17), check=False
+        stores[2].run_id or "",
+        architecture=classical_stand_in,
+        cross_validation=CrossValidation(k=17),
+        check=False,
     )
 
     with pytest.raises(SplitError, match="17 folds"):

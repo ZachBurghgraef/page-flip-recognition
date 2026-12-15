@@ -14,7 +14,7 @@ Multi-context: `GLOSSARY-MAP.md` points to the page-flip Project's glossary (rep
 
 ### Adding an Architecture
 
-An Architecture subclasses `Architecture`, declares its name, Unit, input rank and default Search Space, builds its network from the input shape and number of outputs, and carries `@register_architecture`. Loss, optimizer and metrics are injected by the Project, never set by the Architecture. See `docs/agents/architectures.md`.
+An Architecture subclasses `Architecture`, declares its name, Unit, input rank and default Search Space (and `neural_network = False` only if it is not a neural network, ML Framework ADR 0007), builds its network from the input shape and number of outputs, and carries `@register_architecture`. Loss, optimizer and metrics are injected by the Project, never set by the Architecture. See `docs/agents/architectures.md`.
 
 ### Feature review pages
 
