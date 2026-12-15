@@ -30,6 +30,7 @@ software on the same device (its `torch_version`, `cuda_version`,
 import contextlib
 import copy
 import dataclasses
+import importlib.metadata
 import json
 import pathlib
 import shutil
@@ -104,6 +105,47 @@ class Bootstrap:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
+class Registration:
+    """What the registered Candidate's MLflow model carries.
+
+    `requirements` are the modules loading it needs beyond MLflow, which pins
+    itself. Its environment lists each as the distribution installed here
+    that provides it, at its installed version, rather than the training
+    environment MLflow would infer: `onnxruntime` is `onnxruntime-gpu==...`
+    where that is what's installed. `input_example` stores one Test set Item
+    as the model's input example; the signature describes the input either
+    way. `execution_providers` are the onnxruntime providers
+    `mlflow.pyfunc` loads it with. The defaults keep the Candidate small and
+    loadable with plain onnxruntime on any CPU.
+    """
+
+    requirements: tuple[str, ...] = ("onnxruntime", "numpy")
+    input_example: bool = False
+    execution_providers: tuple[str, ...] = ("CPUExecutionProvider",)
+
+    def __post_init__(self) -> None:
+        """Refuse a requirement no single installed distribution provides."""
+        self.pinned_requirements()
+
+    def pinned_requirements(self) -> list[str]:
+        """Return `requirements` as `distribution==version`, as installed here."""
+        providers = importlib.metadata.packages_distributions()
+        pinned = []
+        for module in self.requirements:
+            distributions = sorted(set(providers.get(module, ())))
+            if len(distributions) != 1:
+                msg = (
+                    f"Candidate requirement {module!r} needs one installed "
+                    f"distribution providing it, found {distributions}"
+                )
+                raise ValueError(msg)
+            [distribution] = distributions
+            version = importlib.metadata.version(distribution)
+            pinned.append(f"{distribution}=={version}")
+        return pinned
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
 class RunOptions:
     """How a Study runs: every choice that is policy, the Project makes.
 
@@ -122,7 +164,7 @@ class RunOptions:
     `source_tags` are set on every run to say which code ran, as
     `source_tags(repo)` gives them. `trainer` holds further Lightning
     `Trainer` arguments, such as `limit_train_batches`, but not
-    `deterministic`.
+    `deterministic`. `registration` is what the registered Candidate carries.
     """
 
     seed: int
@@ -136,6 +178,7 @@ class RunOptions:
     accelerator: str = "auto"
     num_workers: int = 0
     trainer: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    registration: Registration = dataclasses.field(default_factory=Registration)
 
     def __post_init__(self) -> None:
         """Refuse `deterministic` in `trainer`: it has its own field."""
@@ -670,8 +713,9 @@ def _register(
     The Architecture is rebuilt from `checkpoint` without the Training
     Components and exported to ONNX with a dynamic batch axis, so any ONNX
     runtime loads it for any batch size: no pickle, no ML Framework. Its
-    signature and input example come from one real Test set example. The
-    registered model is named after the Experiment; each Study adds a
+    signature comes from one real Test set Item; its environment, input
+    example and execution providers are as the Project's `Registration`
+    says. The registered model is named after the Experiment; each Study adds a
     version. It is saved and logged through the client, so MLflow's global
     tracking and registry URIs are untouched. The Lightning checkpoint stays
     on disk only.
@@ -679,12 +723,12 @@ def _register(
     architecture = setting.declaration.architecture_class()
     model = architecture.load_from_checkpoint(checkpoint, map_location="cpu").eval()
     features, _label = setting.datasets[SetName.TEST][0]
-    example = features.unsqueeze(0)
+    item = features.unsqueeze(0)
     with torch.no_grad():
-        outputs = model(example).numpy()
+        outputs = model(item).numpy()
     exported = torch.onnx.export(
         model,
-        (example,),
+        (item,),
         dynamo=True,
         input_names=[ONNX_INPUT],
         output_names=[ONNX_OUTPUT],
@@ -695,13 +739,16 @@ def _register(
         msg = f"Exporting Architecture {architecture.name!r} to ONNX gave no model"
         raise RuntimeError(msg)
     client = setting.client
+    registration = setting.options.registration
     with tempfile.TemporaryDirectory() as folder:
         saved = pathlib.Path(folder) / CANDIDATE_MODEL
         mlflow.onnx.save_model(
             exported.model_proto,
             saved,
-            signature=infer_signature(example.numpy(), outputs),
-            input_example=example.numpy(),
+            signature=infer_signature(item.numpy(), outputs),
+            input_example=item.numpy() if registration.input_example else None,
+            pip_requirements=registration.pinned_requirements(),
+            onnx_execution_providers=list(registration.execution_providers),
             save_as_external_data=False,
         )
         client.log_artifacts(run_id, str(saved), CANDIDATE_MODEL)
