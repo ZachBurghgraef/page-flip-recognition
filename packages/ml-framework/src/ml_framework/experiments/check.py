@@ -35,8 +35,8 @@ class CheckResult:
     `input_shape` is the Data Pipeline's per-example output, the shape the
     Architecture was built from; `batch_shape` and `output_shape` are the
     batch's, in and out. `recommendations` is advice on the validation plan,
-    such as a recommended `k` when cross-validation is declared (never for a
-    neural network, ADR 0007); nothing enforces it.
+    such as a recommended `k` when cross-validation is declared (ADR 0007);
+    nothing enforces it.
     """
 
     input_shape: tuple[int, ...]

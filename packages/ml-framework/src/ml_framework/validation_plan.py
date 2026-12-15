@@ -7,9 +7,7 @@ with a Holdout) when a variant is built, and, once a `k` is declared, the one
 that splits the non-Test examples Training:Validation as the Split Strategy
 did. It refuses only what can't run at all.
 
-Cross-validation is not offered for training a neural network (ADR 0007),
-and every Architecture today is one, so a variant's recommendation names no
-`k`, and a Split Strategy with no Validation share can't train one.
+A variant's recommendation names no `k` (ADR 0007).
 
 The Test set comes from exactly one place: the Split Strategy's Test share,
 or a Holdout's Waves. `split_problems` refuses neither or both.
@@ -123,8 +121,7 @@ class ValidationPlan(BaseModel):
                 f"Split Strategy {self.strategy.name!r} has no Validation set and "
                 "no cross-validation is declared, so nothing drives early "
                 "stopping or scores a Trial: build a Dataset Variant whose Split "
-                "Strategy has a Validation share (cross-validation is not "
-                "offered for a neural network, ADR 0007)"
+                "Strategy has a Validation share (ADR 0007)"
             )
         return problems
 
@@ -146,8 +143,7 @@ def recommendation(
     """Return the recommended Split Strategy for a variant drawn by `strategy`.
 
     Shown and logged when a Dataset Variant is built, as advice only. It
-    recommends no cross-validation `k`: cross-validation is not offered for
-    training a neural network, which every Architecture today is (ADR 0007).
+    recommends no cross-validation `k` (ADR 0007).
     """
     plan = ValidationPlan(
         strategy=strategy, holdout=None if holdout is None else tuple(holdout)

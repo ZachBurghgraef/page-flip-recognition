@@ -59,7 +59,7 @@ def test_the_provider_folders_become_the_training_and_test_sets(
     }
 
 
-def test_page_flip_judges_only_holdout_split_strategies() -> None:
+def test_page_flip_judges_only_split_strategies_with_a_validation_share() -> None:
     """70/10/20 and 60/20/20; no cross-validation for a neural network (ADR 0007)."""
     assert {
         strategy.name: {str(s): str(share) for s, share in strategy.shares.items()}

@@ -12,23 +12,21 @@ Variant as a dataset input (its Manifest hash as the digest) and a
 hash, the Training Components, the input shape, and the source version the
 Project passes. A Trial also records its point of the Search Space.
 
-A declaration refuses `CrossValidation(k)` for a neural-network Architecture,
-which every Architecture today is (ADR 0007); the k-fold loop below stays for a
-classical model. With `CrossValidation(k)` declared, each Trial instead trains
-k times, once per fold of the pooled Training and Validation sets
-(`DatasetVariant.folds`, drawn once per run with the declared seed, or the
-variant's), each fold from fresh weights and the Trial's one seed. Each fold's
-curves are logged on the Trial run prefixed `fold_<i>_`, such as
-`fold_0_val_f1`, with its best score as `fold_<i>_best_val_<objective>` and its
-best epoch as `fold_<i>_best_epoch`. The Trial's score is the mean of its
-folds' best scores. The pruner then sees one step per fold, not per epoch: the
-running mean is reported after each fold, at step 0 to k-1, so a Trial can be
-pruned between folds but not within one, and a pruner's step settings (such as
-`n_warmup_steps`) count folds. The Candidate is then the best Trial's
-hyperparameters retrained once, in a `candidate` run nested in the Study run,
-on every non-Test Record for as many epochs as `RunOptions.retrain_epochs`
-gives from the folds' best epochs, with no Validation set; the best Trial's
-fold checkpoints are then deleted.
+With `CrossValidation(k)` declared (only for an Architecture that is not a
+neural network, ADR 0007), each Trial instead trains k times, once per fold of
+the pooled Training and Validation sets (`DatasetVariant.folds`, drawn once per
+run with the declared seed, or the variant's), each fold from fresh weights and
+the Trial's one seed. Each fold's curves are logged on the Trial run prefixed
+`fold_<i>_`, such as `fold_0_val_f1`, with its best score as
+`fold_<i>_best_val_<objective>` and its best epoch as `fold_<i>_best_epoch`.
+The Trial's score is the mean of its folds' best scores. The pruner then sees
+one step per fold, not per epoch: the running mean is reported after each fold,
+at step 0 to k-1, so a Trial can be pruned between folds but not within one,
+and a pruner's step settings (such as `n_warmup_steps`) count folds. The
+Candidate is then the best Trial's hyperparameters retrained once, in a
+`candidate` run nested in the Study run, on every non-Test Record for as many
+epochs as `RunOptions.retrain_epochs` gives from the folds' best epochs, with
+no Validation set; the best Trial's fold checkpoints are then deleted.
 
 When the Study ends, its best Trial is the Candidate (or, with
 cross-validation, is retrained as it). The Candidate is scored once on the

@@ -475,8 +475,7 @@ class DatasetVariant:
     def folds(self, k: int, *, seed: int | None = None) -> pd.Series:
         """Return the cross-validation fold of each non-Test Record, 0 to k-1.
 
-        Not offered for training a neural network (ADR 0007); kept for a
-        classical model.
+        See ADR 0007 for when it is used.
 
         The Training and Validation sets are pooled and divided into `k` folds
         by `draw_folds`, seeded with `seed`, or the variant's own seed if None,

@@ -65,7 +65,8 @@ class SplitStrategy(BaseModel):
         """Carve off `test` first, then split the rest into `folds` folds.
 
         Each fold's Validation part is the rest over `folds`; its Training part
-        is the remaining `folds - 1` of them.
+        is the remaining `folds - 1` of them. Not for judging neural-network
+        training, which is not offered cross-validation (ADR 0007).
         """
         rest = 1 - test
         return cls(

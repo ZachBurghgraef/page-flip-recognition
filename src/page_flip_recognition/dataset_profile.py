@@ -29,11 +29,9 @@ from page_flip_recognition.source_dataset import ingest_source_dataset
 # Each provider folder (Wave) and the set of the provider's split it becomes.
 PROVIDER_SET_BY_WAVE = {"training": SetName.TRAINING, "testing": SetName.TEST}
 
-# #5's holdout Split Strategies, at least 30 examples per label per set, and a
-# flag when 60/20/20 is viable but 70/10/20 isn't. #5 also judged five-fold
-# cross-validation; it isn't offered for training a neural network, which
-# every Architecture page-flip trains is (ML Framework ADR 0007), so it is
-# not judged.
+# #5's Split Strategies with a Validation share, at least 30 examples per
+# label per set, and a flag when 60/20/20 is viable but 70/10/20 isn't. #5's
+# five-fold cross-validation is not judged (ML Framework ADR 0007).
 PROFILE_POLICY = ProfilePolicy(
     split_strategies=(
         SplitStrategy(

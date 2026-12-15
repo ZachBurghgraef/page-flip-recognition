@@ -201,7 +201,7 @@ def test_a_dry_run_drafts_and_prints_flags_without_finalizing(
     assert [line.split(":")[0] for line in lines] == VARIANT_NAMES
     assert all(": draft (" in line for line in lines)
     assert "allow_unviable_strategy=True" in lines[2]
-    # Advice only: 70/10/20 folds 7:1 (k=8), 60/20/20 folds 3:1 (k=4).
+    # Advice only: 70/10/20 for both, and no cross-validation k (ADR 0007).
     assert lines[1].endswith("[recommended_split=70/10/20]")
     assert lines[2].endswith("[recommended_split=70/10/20]")
     assert not store_root.exists()

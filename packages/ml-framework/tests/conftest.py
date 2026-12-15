@@ -9,12 +9,13 @@ from ml_framework.architectures.baseline_cnn import BaselineCNN
 
 
 class ClassicalStandIn(BaselineCNN):
-    """BaselineCNN under another name, declared not to be a neural network.
+    """BaselineCNN under another name, falsely declared not a neural network.
 
-    Cross-validation is refused for a neural network (ADR 0007), and every
-    real Architecture is one. This stands in for the classical model the
-    machinery is kept for, so its tests can still declare `CrossValidation(k)`.
-    It is registered only while a test asks for it.
+    A deliberate, test-only fiction: it is a torch network, and a real
+    Architecture must never do this. It stands in for the non-network model
+    the cross-validation machinery is kept for (ADR 0007), so that
+    machinery's tests can still declare `CrossValidation(k)`. It is
+    registered only while a test asks for it.
     """
 
     name = "classical_stand_in"
