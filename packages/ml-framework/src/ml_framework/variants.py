@@ -11,6 +11,7 @@ Only a finalized variant feeds an Experiment: it serves each set of its Split
 as a torch Dataset reading Items from the Project's Item Store.
 """
 
+import enum
 import hashlib
 import json
 import pathlib
@@ -19,11 +20,12 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Self
 
 import mlflow.artifacts
-import mlflow.data
 import numpy as np
 import pandas as pd
 import torch
 from mlflow import MlflowClient
+from mlflow.data.dataset_source import DatasetSource
+from mlflow.data.dataset_source_registry import get_registered_sources
 from mlflow.entities import Dataset, DatasetInput, InputTag
 from pydantic import (
     BaseModel,
@@ -35,7 +37,7 @@ from pydantic import (
 
 from ml_framework.datasets import LazyImageDataset
 from ml_framework.item_store import find_item, write_durably
-from ml_framework.manifest import effective_groups, manifest_hash
+from ml_framework.manifest import effective_groups, manifest_hash, manifest_schema
 from ml_framework.profile import (
     DatasetProfile,
     ProfilePolicy,
@@ -51,6 +53,18 @@ from ml_framework.validation_plan import recommendation, split_problems
 
 DATASETS_EXPERIMENT = "datasets"
 RUN_TYPE = "dataset"
+# The tag and param keys of a dataset run, shared by `finalize`, which writes
+# them, and `load_variant` and `_existing_run`, which read them. Flags are
+# keyed by `Flag` and `viable_flag`.
+RUN_TYPE_TAG = "run_type"
+VARIANT_HASH_TAG = "variant_hash"
+MANIFEST_HASH_KEY = "manifest_hash"  # a tag and a param
+UNIT_KEY = "unit"  # a tag and a param
+ALLOW_LEAKING_PARAM = "allow_leaking"
+ALLOW_UNVIABLE_STRATEGY_PARAM = "allow_unviable_strategy"
+# MLflow's source type, and source class, for a dataset in a local file.
+LOCAL_SOURCE_TYPE = "local"
+_LOCAL_SOURCE_CLASS = "LocalArtifactDatasetSource"
 # MLflow's dataset digest holds at most 36 characters (see
 # docs/research/mlflow-dataset-tracking.md, 1.2).
 DIGEST_LENGTH = 36
@@ -62,6 +76,43 @@ _STORED = "stored"
 
 
 FINALIZED_MESSAGE = "A finalized Dataset Variant can't be changed; derive a new one"
+
+
+class Flag(enum.StrEnum):
+    """A Dataset Variant's flag, named as `flags` and its MLflow tag key.
+
+    Each Split Strategy's viability is a flag too, keyed by `viable_flag`.
+    """
+
+    LEAKING = "leaking"
+    IMBALANCED = "imbalanced"
+    NEEDS_FALLBACK_STRATEGY = "needs_fallback_strategy"
+    ALLOW_UNVIABLE_STRATEGY = "allow_unviable_strategy"
+
+
+def viable_flag(strategy: SplitStrategy) -> str:
+    """Return the flag, and MLflow tag key, of a Split Strategy's viability."""
+    return f"viable/{strategy.name}"
+
+
+def _mlflow_bool(value: bool) -> str:  # noqa: FBT001
+    """Return a boolean as MLflow tags and params hold it: `true` or `false`."""
+    return str(value).lower()
+
+
+def _local_source(path: pathlib.Path) -> DatasetSource:
+    """Return MLflow's own source for the local file `path`, named, not resolved.
+
+    MLflow registers this class once per local URI scheme, so resolving a
+    path finds it twice and warns; picking it by name doesn't. The last
+    registered wins, as when MLflow resolves.
+    """
+    (*_, source_class) = (
+        source
+        for source in get_registered_sources()
+        if source.__name__ == _LOCAL_SOURCE_CLASS
+    )
+    return source_class(str(path.resolve()))
 
 
 class FinalizedVariantError(RuntimeError):
@@ -242,19 +293,21 @@ class DatasetVariant:
         policy names a fallback; `viable/<Split Strategy>` for each judged one;
         and `allow_unviable_strategy`, the Project's override of viability.
         """
-        flags = {
-            "leaking": self._profile.leaking,
-            "imbalanced": self._profile.imbalanced,
+        flags: dict[str, bool] = {
+            Flag.LEAKING: self._profile.leaking,
+            Flag.IMBALANCED: self._profile.imbalanced,
         }
         if self._profile.needs_fallback_strategy is not None:
-            flags["needs_fallback_strategy"] = self._profile.needs_fallback_strategy
+            flags[Flag.NEEDS_FALLBACK_STRATEGY] = self._profile.needs_fallback_strategy
         flags.update(
             {
-                f"viable/{name}": viability.viable
-                for name, viability in self._profile.split_viability.items()
+                viable_flag(strategy): self._profile.split_viability[
+                    strategy.name
+                ].viable
+                for strategy in self._profile.policy.split_strategies
             }
         )
-        flags["allow_unviable_strategy"] = self._spec.allow_unviable_strategy
+        flags[Flag.ALLOW_UNVIABLE_STRATEGY] = self._spec.allow_unviable_strategy
         return flags
 
     @property
@@ -337,11 +390,11 @@ class DatasetVariant:
             experiment_id,
             run_name=self._spec.name,
             tags={
-                "run_type": RUN_TYPE,
-                "manifest_hash": digest,
-                "variant_hash": self.variant_hash,
-                "unit": str(self._spec.unit),
-                **{key: str(value).lower() for key, value in self.flags.items()},
+                RUN_TYPE_TAG: RUN_TYPE,
+                MANIFEST_HASH_KEY: digest,
+                VARIANT_HASH_TAG: self.variant_hash,
+                UNIT_KEY: str(self._spec.unit),
+                **{key: _mlflow_bool(value) for key, value in self.flags.items()},
                 **self.recommendation,
             },
         )
@@ -377,16 +430,24 @@ class DatasetVariant:
         return self._dataset_input(self._manifest_path, context)
 
     def _dataset_input(self, manifest_path: pathlib.Path, context: str) -> DatasetInput:
-        dataset = mlflow.data.from_pandas(
-            self._manifest,
-            source=str(manifest_path.resolve()),
+        """Return the dataset input, its source and schema declared, not inferred.
+
+        The source is the stored Manifest, a local file; the schema is
+        `manifest_schema`'s. Declaring both leaves MLflow nothing to guess.
+        """
+        dataset = Dataset(
             name=self._spec.name,
             digest=self.digest,
+            source_type=LOCAL_SOURCE_TYPE,
+            source=_local_source(manifest_path).to_json(),
+            schema=json.dumps(
+                {"mlflow_colspec": manifest_schema(self._manifest).to_dict()}
+            ),
+            profile=json.dumps(
+                {"num_rows": len(self._manifest), "num_elements": self._manifest.size}
+            ),
         )
-        return DatasetInput(
-            Dataset(**dataset.to_dict()),
-            tags=[InputTag("mlflow.data.context", context)],
-        )
+        return DatasetInput(dataset, tags=[InputTag("mlflow.data.context", context)])
 
     def torch_dataset(
         self,
@@ -530,13 +591,13 @@ def load_variant(store: ProjectStore, run_id: str) -> DatasetVariant:
     """
     client = MlflowClient(tracking_uri=store.tracking_uri)
     run = client.get_run(run_id)
-    if run.data.tags.get("run_type") != RUN_TYPE:
+    if run.data.tags.get(RUN_TYPE_TAG) != RUN_TYPE:
         msg = f"Run {run_id} is not a finalized Dataset Variant"
         raise VariantStoreError(msg)
     if run.info.status != "FINISHED":
         msg = f"Run {run_id} is {run.info.status}, not FINISHED: never finalized"
         raise VariantStoreError(msg)
-    digest = run.data.tags["manifest_hash"]
+    digest = run.data.tags[MANIFEST_HASH_KEY]
     manifest_path = store.variants / f"{digest}.csv"
     if not manifest_path.is_file():
         msg = f"No Manifest {manifest_path} for run {run_id}"
@@ -591,8 +652,9 @@ def _existing_run(
     runs = client.search_runs(
         [experiment_id],
         filter_string=(
-            f"tags.run_type = '{RUN_TYPE}' and tags.manifest_hash = '{digest}' "
-            f"and tags.variant_hash = '{variant_hash}' "
+            f"tags.{RUN_TYPE_TAG} = '{RUN_TYPE}' "
+            f"and tags.{MANIFEST_HASH_KEY} = '{digest}' "
+            f"and tags.{VARIANT_HASH_TAG} = '{variant_hash}' "
             "and attributes.status = 'FINISHED'"
         ),
         max_results=1,
@@ -604,16 +666,16 @@ def _params(spec: VariantSpec, digest: str) -> dict[str, str]:
     """Return the run's params: the Split Strategy and how the Split was drawn."""
     return {
         "name": spec.name,
-        "unit": str(spec.unit),
+        UNIT_KEY: str(spec.unit),
         "split_strategy": spec.strategy.name,
         "split_shares": json.dumps(
             {str(s): str(share) for s, share in spec.strategy.shares.items()}
         ),
         "seed": str(spec.seed),
         "holdout": "none" if spec.holdout is None else ",".join(spec.holdout),
-        "allow_leaking": str(spec.allow_leaking).lower(),
-        "allow_unviable_strategy": str(spec.allow_unviable_strategy).lower(),
-        "manifest_hash": digest,
+        ALLOW_LEAKING_PARAM: _mlflow_bool(spec.allow_leaking),
+        ALLOW_UNVIABLE_STRATEGY_PARAM: _mlflow_bool(spec.allow_unviable_strategy),
+        MANIFEST_HASH_KEY: digest,
     }
 
 

@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
 
-from ml_framework.manifest import canonical_order, effective_groups
+from ml_framework.manifest import canonical_order, effective_groups, leaking_groups
 from ml_framework.profile import SetName, SplitStrategy
 
 
@@ -121,13 +121,6 @@ def draw_folds(manifest: pd.DataFrame, *, k: int, seed: int) -> pd.Series:
         folds[members] = fold
     by_position = pd.Series(folds, index=ordered.index).sort_index()
     return pd.Series(by_position.to_numpy(), index=manifest.index, name="fold")
-
-
-def leaking_groups(split: pd.DataFrame) -> list[str]:
-    """Return, sorted, every Group with Items in more than one set of `split`."""
-    sets_per_group = split.assign(group=effective_groups(split)).groupby("group")["set"]
-    counts = sets_per_group.nunique()
-    return sorted(str(group) for group in counts.index[counts > 1])
 
 
 def _share_of_rest(strategy: SplitStrategy) -> Fraction:

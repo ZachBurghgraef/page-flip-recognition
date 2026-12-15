@@ -18,7 +18,11 @@ from ml_framework.diversity import (
     intraclass_correlation,
     vendi_score,
 )
-from ml_framework.manifest import effective_groups
+from ml_framework.manifest import (
+    effective_groups,
+    groups_with_several,
+    leaking_groups,
+)
 
 
 class Unit(enum.StrEnum):
@@ -180,7 +184,7 @@ def profile_dataset(
     counts = _examples(manifest, unit, ["label"])["label"].value_counts()
     shares = counts / counts.sum()
     per_set = _examples_per_set(manifest, unit, sorted(counts.index))
-    leaking_groups = _groups_with_several(manifest, "set")
+    leaking = leaking_groups(manifest)
     viability = {
         strategy.name: _viability(counts, strategy, policy.min_examples_per_set)
         for strategy in policy.split_strategies
@@ -198,8 +202,8 @@ def profile_dataset(
             }
             for set_name, label_counts in per_set.items()
         },
-        leaking=bool(leaking_groups),
-        leaking_groups=leaking_groups,
+        leaking=bool(leaking),
+        leaking_groups=leaking,
         split_viability=viability,
         needs_fallback_strategy=(
             None
@@ -217,16 +221,10 @@ def _check_shape(manifest: pd.DataFrame) -> None:
     if unknown_sets:
         msg = f"Sets {unknown_sets} are not among {[str(s) for s in SetName]}"
         raise ManifestShapeError(msg)
-    mixed = _groups_with_several(manifest, "label")
+    mixed = groups_with_several(manifest, "label")
     if mixed:
         msg = f"Groups {mixed} carry more than one label"
         raise ManifestShapeError(msg)
-
-
-def _groups_with_several(manifest: pd.DataFrame, column: str) -> list[str]:
-    """Return, sorted, every Group whose Items hold more than one `column` value."""
-    values_per_group = manifest.groupby("group")[column].nunique()
-    return sorted(str(group) for group in values_per_group.index[values_per_group > 1])
 
 
 def _embedding_measures(
