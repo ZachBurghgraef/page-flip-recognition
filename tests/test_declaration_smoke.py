@@ -23,7 +23,6 @@ from page_flip_recognition import paths
 from page_flip_recognition.experiment import ArchitectureName, check, load
 from page_flip_recognition.training_components import NUM_OUTPUTS
 
-EXPERIMENTS = sorted((paths.REPO_ROOT / "experiments").glob("*.py"))
 FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "source_dataset"
 # One Flip and one Not-flip fixture Frame: a batch of two.
 FRAMES = (
@@ -32,14 +31,15 @@ FRAMES = (
 )
 
 
-@pytest.mark.parametrize("path", EXPERIMENTS, ids=lambda path: path.stem)
-def test_every_declaration_smoke_checks_on_fixture_frames(path: pathlib.Path) -> None:
+def test_every_declaration_smoke_checks_on_fixture_frames(
+    declaration_path: pathlib.Path,
+) -> None:
     """It parses, and two Frames through its own pipeline and Architecture give logits.
 
     `smoke_check` runs both pipeline variants and builds the Architecture at
     one point inside the declaration's narrowed Search Space.
     """
-    declaration = load(path)
+    declaration = load(declaration_path)
 
     result = smoke_check(declaration, FRAMES, num_outputs=NUM_OUTPUTS)
 
@@ -56,14 +56,13 @@ def test_every_architecture_page_flip_registers_passes_the_contract(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("path", EXPERIMENTS, ids=lambda path: path.stem)
 def test_every_declaration_passes_check_on_its_finalized_variant(
-    path: pathlib.Path,
+    declaration_path: pathlib.Path,
 ) -> None:
     """One real batch of each declared Experiment, from page-flip's own stores."""
     if not paths.PROJECT_STORE_ROOT.is_dir():
         pytest.skip(f"No Project store at {paths.PROJECT_STORE_ROOT}")
 
-    result = check(load(path))
+    result = check(load(declaration_path))
 
     assert result.output_shape[1:] == (NUM_OUTPUTS,)

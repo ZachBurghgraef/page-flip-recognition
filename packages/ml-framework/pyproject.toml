@@ -39,6 +39,11 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# importlib: tests/ is not a package, so pytest imports each test module by its
+# path rather than putting tests/ on sys.path. This keeps the suite's module
+# names out of the global namespace; it is also pytest's recommended mode for
+# new projects.
+addopts = ["--import-mode=importlib"]
 markers = [
     "gpu: needs a CUDA device, and skips without one; `pytest -m gpu` runs only these",
     "integration: needs real data or a finalized Dataset Variant; CI deselects it",

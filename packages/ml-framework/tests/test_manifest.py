@@ -3,7 +3,14 @@
 import pandas as pd
 import pytest
 
-from ml_framework.manifest import canonical_order, effective_groups, manifest_hash
+from ml_framework.manifest import (
+    canonical_order,
+    effective_groups,
+    groups_with_several,
+    leaking_groups,
+    manifest_hash,
+    manifest_schema,
+)
 
 
 def _small_manifest() -> pd.DataFrame:
@@ -99,3 +106,54 @@ def test_an_item_with_no_declared_group_is_its_own_group() -> None:
         "item:cc",
         "item:dd",
     ]
+
+
+def test_leaking_groups_names_each_group_in_more_than_one_set() -> None:
+    """An ungrouped Item is its own Group, so it never leaks."""
+    split = pd.DataFrame(
+        {
+            "file_hash": ["aa", "bb", "cc", "dd", "ee"],
+            "group": ["g1", "g1", "g2", "g2", None],
+            "set": ["training", "test", "training", "training", "test"],
+        }
+    )
+
+    assert leaking_groups(split) == ["g1"]
+    assert leaking_groups(split[split["group"] != "g1"]) == []
+
+
+def test_groups_with_several_checks_any_column() -> None:
+    """The same check finds a Group that carries two labels."""
+    manifest = pd.DataFrame(
+        {
+            "file_hash": ["aa", "bb", "cc", "dd"],
+            "label": ["a", "b", "a", "a"],
+            "group": ["g2", "g2", "g1", "g1"],
+        }
+    )
+
+    assert groups_with_several(manifest, "label") == ["g2"]
+
+
+def test_a_manifest_schema_marks_columns_with_missing_values_optional() -> None:
+    """A blank Group is allowed; a column that is always filled is required."""
+    manifest = pd.DataFrame(
+        {
+            "file_hash": ["aa", "bb"],
+            "group": ["g1", None],
+            "frame_index": [0, 1],
+            "weight": [0.5, 1.0],
+            "flipped": [True, False],
+        }
+    )
+
+    columns = {c["name"]: c for c in manifest_schema(manifest).to_dict()}
+
+    assert {name: c["type"] for name, c in columns.items()} == {
+        "file_hash": "string",
+        "group": "string",
+        "frame_index": "long",
+        "weight": "double",
+        "flipped": "boolean",
+    }
+    assert {name for name, c in columns.items() if not c["required"]} == {"group"}

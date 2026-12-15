@@ -29,6 +29,7 @@ from ml_framework.experiments import (
     Bootstrap,
     CheckResult,
     ExperimentDeclaration,
+    Registration,
     RunOptions,
     StudyResult,
     StudySettings,
@@ -82,8 +83,9 @@ def run_options() -> RunOptions:
     Seeded at `SEED` and deterministic, so a Study run again on the same
     machine trains the same weights; Optuna's TPE sampler and median pruner;
     batches of 32 when the Search Space doesn't tune them; four loader
-    workers; a 95% interval from 1000 resamples of whole Recordings; and the
-    repo's git commit.
+    workers; a 95% interval from 1000 resamples of whole Recordings; the
+    repo's git commit; and a Candidate registered with onnxruntime and numpy
+    as its only requirements, no input example, loaded on CPU.
     """
     return RunOptions(
         seed=SEED,
@@ -95,6 +97,11 @@ def run_options() -> RunOptions:
         bootstrap=Bootstrap(resamples=1000, confidence=0.95, seed=SEED),
         source_tags=source_tags(paths.REPO_ROOT),
         num_workers=4,
+        registration=Registration(
+            requirements=("onnxruntime", "numpy"),
+            input_example=False,
+            execution_providers=("CPUExecutionProvider",),
+        ),
     )
 
 
