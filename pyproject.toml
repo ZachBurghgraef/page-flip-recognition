@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = "==3.12.15"
 dependencies = [
+    "ml-framework",
     "albumentations>=2.0.8",
     "captum>=0.9.0",
     "graphviz>=0.21",
@@ -39,10 +40,59 @@ name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
+[tool.uv.workspace]
+members = ["packages/*"]
+
 [tool.uv.sources]
+ml-framework = { workspace = true }
 torch = { index = "pytorch-cu126" }
 torchvision = { index = "pytorch-cu126" }
 torchaudio = { index = "pytorch-cu126" }
 
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
 [tool.uv]
 environments = ["sys_platform == 'linux'"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# importlib: neither test folder is a package, and the Project's and the ML
+# Framework's suites share module names (test_imports.py, ...). In pytest's
+# default `prepend` mode, `pytest packages/ml-framework/tests tests` (which reads
+# this file) stops at collection on the second module of each name.
+addopts = ["--import-mode=importlib"]
+markers = [
+    "gpu: needs a CUDA device, and skips without one; `pytest -m gpu` runs only these",
+    "integration: needs real data or a finalized Dataset Variant; CI deselects it",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+# Every rule set is on. Each ignore below names why it can't apply here.
+select = ["ALL"]
+ignore = [
+    "COM812", # conflicts with `ruff format`, per the ruff docs
+    "CPY001", # copyright headers: the repo has no licence policy
+    "D203",   # incompatible with D211 (no blank line before class docstring)
+    "D213",   # incompatible with D212 (summary on the first docstring line)
+    "N812",   # `L`, `F`, `A` are Lightning's, PyTorch's and Albumentations' own conventions
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",   # pytest is built on bare `assert`
+    "INP001", # tests/ is not a package
+]
+"experiments/**" = [
+    "INP001", # declaration files run by path (ADR 0004), not a package
+]
+".github/scripts/**" = [
+    "INP001", # standalone scripts, not a package
+    "T201",   # printing is the script's output
+]

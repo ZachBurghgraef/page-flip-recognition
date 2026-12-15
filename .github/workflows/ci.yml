@@ -1,0 +1,96 @@
+name: CI
+
+# pull_request tests each PR merged into its base branch; push tests every
+# pushed branch as-is, including direct pushes that have no PR. A branch with
+# an open PR therefore gets both runs on each push.
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Lint and format check. Only the dev group is installed (no torch), so the
+  # ruff version comes from uv.lock and the job stays fast.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12.15"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Lint
+        run: uv run --frozen --only-group dev ruff check --output-format github .
+
+      - name: Check formatting
+        if: success() || failure()
+        run: uv run --frozen --only-group dev ruff format --check .
+
+  # One job per package, so each suite passes or fails on its own. Both run from
+  # the repo root; pytest takes the ML Framework suite's rootdir and settings from
+  # packages/ml-framework/pyproject.toml, as it will once that package has its
+  # own repo (ADR 0005). The page-flip leg also collects both suites together
+  # (the last step), so a failure there can come from either suite's collection.
+  pytest:
+    name: pytest (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: page-flip
+            tests: tests
+          - suite: ml-framework
+            tests: packages/ml-framework/tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12.15"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      # The lockfile pins CUDA 12.6 builds of torch, torchvision and torchaudio,
+      # which pull ~3 GB of nvidia-* / cuda-* / triton wheels. CI runners have no
+      # GPU, so install everything else from the lockfile and swap in the CPU
+      # builds of the same torch versions. Local installs are unchanged.
+      - name: Install locked dependencies except the CUDA stack
+        run: |
+          gpu_pkgs=$(python3 .github/scripts/cuda_packages.py --exclude)
+          uv sync --frozen $(printf -- '--no-install-package %s ' $gpu_pkgs)
+
+      - name: Install CPU builds of the locked torch versions
+        run: |
+          uv pip install --index-url https://download.pytorch.org/whl/cpu \
+            $(python3 .github/scripts/cuda_packages.py --cpu-pins)
+
+      # The suites run on committed fixtures alone. data/ and outputs/ are
+      # ignored by git, so a clean checkout has neither; fail loudly if a step
+      # above ever creates them, since a test could then pass on local data.
+      - name: Check there is no data/ or outputs/ folder
+        run: |
+          for folder in data outputs; do
+            if [ -e "$folder" ]; then echo "::error::$folder/ exists"; exit 1; fi
+          done
+
+      # Tests marked `integration` need real data or a finalized Dataset
+      # Variant; check() covers those when an Experiment is submitted.
+      - name: Run pytest
+        run: uv run --no-sync pytest -m "not integration" ${{ matrix.tests }}
+
+      # Keeps the one-command run (`pytest packages/ml-framework/tests tests`)
+      # working; see the pytest settings in the root pyproject.toml for what
+      # breaks it. Collecting is enough to catch that, and one leg is enough.
+      - name: Check both suites collect in one run
+        if: matrix.suite == 'page-flip'
+        run: uv run --no-sync pytest --collect-only -q packages/ml-framework/tests tests

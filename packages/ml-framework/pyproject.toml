@@ -1,0 +1,70 @@
+[project]
+name = "ml-framework"
+version = "0.1.0"
+description = "Project-independent machinery for storing data, versioning Dataset Variants and running Experiments"
+readme = "README.md"
+requires-python = "==3.12.15"
+dependencies = [
+    "albumentations>=2.0.8",
+    "lightning>=2.6.6",
+    "mlflow>=3.18.0",
+    "numpy>=2.5.4",
+    "onnx>=1.23.2",
+    "onnxruntime>=1.32.0",
+    "onnxscript>=0.7.2",
+    "opencv-python-headless>=5.0.0.93",
+    "optuna>=5.1.0",
+    "optuna-integration>=5.1.0",
+    "pandas>=3.1.1",
+    "pillow>=13.0.0",
+    "pydantic>=2.14.3",
+    "scikit-learn>=1.9.1",
+    "torch>=2.14.1",
+    "torchmetrics>=1.9.0",
+    "torchvision>=0.29.1",
+]
+
+[dependency-groups]
+# Tools for working on the ML Framework itself (tests, lint), not for using it.
+# The same versions as the workspace root's dev group, so the lock is unchanged
+# while the two share a repo.
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# importlib: tests/ is not a package, so pytest imports each test module by its
+# path rather than putting tests/ on sys.path. This keeps the suite's module
+# names out of the global namespace; it is also pytest's recommended mode for
+# new projects.
+addopts = ["--import-mode=importlib"]
+markers = [
+    "gpu: needs a CUDA device, and skips without one; `pytest -m gpu` runs only these",
+    "integration: needs real data or a finalized Dataset Variant; CI deselects it",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+# Every rule set is on. Each ignore below names why it can't apply here.
+select = ["ALL"]
+ignore = [
+    "COM812", # conflicts with `ruff format`, per the ruff docs
+    "CPY001", # copyright headers: the repo has no licence policy
+    "D203",   # incompatible with D211 (no blank line before class docstring)
+    "D213",   # incompatible with D212 (summary on the first docstring line)
+    "N812",   # `L`, `F`, `A` are Lightning's, PyTorch's and Albumentations' own conventions
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",   # pytest is built on bare `assert`
+    "INP001", # tests/ is not a package
+]
