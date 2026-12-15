@@ -3,12 +3,14 @@
 import json
 import pathlib
 import stat
+import warnings
 from fractions import Fraction
 
 import pandas as pd
 import pytest
 import torch
 from mlflow import MlflowClient
+from mlflow.data.dataset_source_registry import get_dataset_source_from_json
 from pydantic import ValidationError
 
 from ml_framework.item_store import MissingItemError, store_item
@@ -30,6 +32,7 @@ from ml_framework.variants import (
     VariantSpec,
     VariantStoreError,
     load_variant,
+    viable_flag,
 )
 
 SEVENTY_TEN_TWENTY = SplitStrategy(
@@ -203,6 +206,44 @@ def test_finalizing_logs_one_dataset_run(
     assert dataset_input.dataset.digest == variant.manifest_hash[:36]
     assert {t.key: t.value for t in dataset_input.tags} == {
         "mlflow.data.context": "finalized"
+    }
+
+
+def test_the_dataset_input_declares_its_source_and_schema(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """MLflow is told the source and schema, so it warns about neither."""
+    source_manifest = source_manifest.assign(frame_index=range(len(source_manifest)))
+    variant = _draft(source_manifest)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run_id = variant.finalize(store, item_store)
+
+    messages = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+    assert not [m for m in messages if "dataset source" in m or "schema" in m]
+    run = MlflowClient(tracking_uri=store.tracking_uri).get_run(run_id)
+    (dataset_input,) = run.inputs.dataset_inputs
+    dataset = dataset_input.dataset
+    source = get_dataset_source_from_json(dataset.source, dataset.source_type)
+    assert source.uri == str(variant.manifest_path.resolve())
+    columns = json.loads(dataset.schema)["mlflow_colspec"]
+    assert {c["name"]: c["type"] for c in columns}["frame_index"] == "long"
+
+
+def test_a_loaded_variant_has_the_flags_its_run_was_tagged_with(
+    source_manifest: pd.DataFrame, store: ProjectStore, item_store: pathlib.Path
+) -> None:
+    """Logging and loading name the flags with the same keys."""
+    variant = _draft(source_manifest, holdout=["late"], allow_leaking=True)
+    run_id = variant.finalize(store, item_store)
+
+    loaded = load_variant(store, run_id)
+
+    tags = MlflowClient(tracking_uri=store.tracking_uri).get_run(run_id).data.tags
+    assert viable_flag(SEVENTY_TEN_TWENTY) in loaded.flags
+    assert {key: tags[key] for key in loaded.flags} == {
+        key: str(value).lower() for key, value in loaded.flags.items()
     }
 
 
